@@ -1,5 +1,6 @@
 import { useState, useEffect, useLayoutEffect, useCallback, useMemo, useRef, useId, type KeyboardEvent, type ReactNode } from 'react'
 import { createPortal, flushSync } from 'react-dom'
+import { HandoffRequest } from './features/sharing/HandoffRequest'
 import { WorkspaceHandoff } from './features/sharing/WorkspaceHandoff'
 import { useNavigate } from '@tanstack/react-router'
 import { Checkbox, Dialog, DropdownMenu, Tooltip, useKumoToastManager } from '@cloudflare/kumo'
@@ -1581,6 +1582,10 @@ export default function ShareModal({
             </ShareWarning>
           )}
 
+          {open && gadgetId === undefined && currentUser && (
+            <HandoffRequest key={`request-${metadata.id}`} overseer={overseer} collaborators={collaborators}
+              ownerId={isOwner ? currentUser.id : undefined} />
+          )}
           {open && isOwner && gadgetId === undefined && (
             <WorkspaceHandoff key={metadata.id} overseer={overseer} restricted={containsRestrictedData} />
           )}
