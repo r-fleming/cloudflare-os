@@ -1507,6 +1507,9 @@ export function makeOverseerStorage(storage: DurableObjectStorage) {
     singletons: {
       // Initialized on first startup.
       ownerId: <string | undefined>undefined,
+      // Planning only. No permission or execution path consumes this as a grant.
+      handoffRequest: <{id: string; owner: string; recipient: string; grant: number;
+        expires: number; acknowledged: boolean} | null>null,
       // Set when the workspace starts being deleted. From then on it can't be opened. Its storage is
       // wiped only after every user who had it listed has confirmed removing it, along with their
       // unread state and queued notifications for it (see pendingUserUpdates).

@@ -16639,6 +16639,54 @@ class OverseerClientInterface extends RpcTarget implements Overseer {
     await this.impl.drainAutoApprovals(gatekeeperId);
   }
 
+  #liveHandoff(sharing: SharingManager) {
+    let request = this.impl.storage.handoffRequest.get();
+    if (!request || request.owner !== this.impl.ownerId || request.expires <= Date.now() ||
+        sharing.handoffGrant(request.recipient) !== request.grant) return null;
+    return request;
+  }
+
+  async getHandoffRequest() {
+    let request = this.#liveHandoff(await this.impl.getSharingManager());
+    if (!request || (request.owner !== this.clientUserId &&
+        request.recipient !== this.clientProfileId)) return null;
+    let {id, recipient, expires, acknowledged} = request;
+    return {id, recipient, expires, acknowledged};
+  }
+
+  async requestHandoff(recipient: string): Promise<void> {
+    let sharing = await this.impl.getSharingManager();
+    if (!this.isOwner || this.clientUserId !== this.impl.ownerId) {
+      throw new Error("Only the owner can request a handoff.");
+    }
+    let grant = sharing.handoffGrant(recipient);
+    if (grant === undefined) throw new Error("Invite a workspace collaborator directly first.");
+    if (this.#liveHandoff(sharing)) throw new Error("Withdraw the current request first.");
+    this.impl.storage.handoffRequest.put({
+      id: crypto.randomUUID(), owner: this.clientUserId, grant, recipient,
+      expires: Date.now() + 7 * 86400000, acknowledged: false,
+    });
+  }
+
+  async respondToHandoff(id: string, action: "acknowledge" | "withdraw"): Promise<void> {
+    let sharing = await this.impl.getSharingManager();
+    let request = this.#liveHandoff(sharing);
+    let unavailable = () => new Error("Handoff request unavailable.");
+    if (!request || request.id !== id) throw unavailable();
+    let recipient = request.recipient === this.clientProfileId;
+    if (action === "withdraw" && (recipient || request.owner === this.clientUserId)) {
+      this.impl.storage.handoffRequest.put(null);
+      return;
+    }
+    if (!recipient || action !== "acknowledge") throw unavailable();
+    // Use the same workspace-wide observer verification as open(). No new grant, share key,
+    // or owner exemption. Re-read after verification: the request may have been withdrawn.
+    let access = await this.impl.authorizeCollaborator(
+        this.clientProfileId, this.#clientUser, {requireBuild: true});
+    if (access?.role !== "build" || this.#liveHandoff(sharing)?.id !== id) throw unavailable();
+    this.impl.storage.handoffRequest.put({...request, acknowledged: true});
+  }
+
   async previewWorkspaceHandoff() {
     if (!this.isOwner || !this.impl.ownerId) {
       throw new Error("Only the workspace owner can review a handoff.");
@@ -17921,6 +17969,9 @@ class UseOverseerInterface extends RpcTarget implements Overseer {
   async rejectAction(_id: number): Promise<void> { this.#deny(); }
   async acceptStagedActions(): Promise<{outcome: "applied" | "failed"}> { this.#deny(); }
   async discardStagedActions(): Promise<void> { this.#deny(); }
+  async getHandoffRequest(): Promise<never> { this.#deny(); }
+  async requestHandoff(): Promise<never> { this.#deny(); }
+  async respondToHandoff(): Promise<never> { this.#deny(); }
   async previewWorkspaceHandoff(): Promise<never> { this.#deny(); }
   async listHooks(): Promise<BoundHookInfo[]> { this.#deny(); }
   async enableHook(_id: number): Promise<void> { this.#deny(); }
