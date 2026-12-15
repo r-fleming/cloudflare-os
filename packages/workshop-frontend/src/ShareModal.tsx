@@ -1,5 +1,6 @@
 import { useState, useEffect, useLayoutEffect, useCallback, useMemo, useRef, useId, type KeyboardEvent, type ReactNode } from 'react'
 import { createPortal, flushSync } from 'react-dom'
+import { WorkspaceHandoff } from './features/sharing/WorkspaceHandoff'
 import { useNavigate } from '@tanstack/react-router'
 import { Checkbox, Dialog, DropdownMenu, Tooltip, useKumoToastManager } from '@cloudflare/kumo'
 import { CaretDown, CaretLeft, CaretRight, Check, Copy, Eye, Link, LockSimple, PencilSimple, ShieldWarning, Trash, UserPlus, UsersThree, X } from '@phosphor-icons/react'
@@ -1580,6 +1581,9 @@ export default function ShareModal({
             </ShareWarning>
           )}
 
+          {open && isOwner && gadgetId === undefined && (
+            <WorkspaceHandoff key={metadata.id} overseer={overseer} restricted={containsRestrictedData} />
+          )}
           <section aria-labelledby="people-heading" className="mt-3">
             <h3 id="people-heading" className="sr-only">People with access</h3>
             {gadgetId !== undefined ? (

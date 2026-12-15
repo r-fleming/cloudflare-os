@@ -6686,6 +6686,24 @@ export interface Overseer extends RpcTarget {
    */
   listHooks(): Promise<BoundHookInfo[]>;
 
+  /** Owner-only, read-only inventory for planning a whole-workspace handoff. Includes
+   * connections even when no gadget binds them. Does not authorize a transfer. */
+  previewWorkspaceHandoff(): Promise<{
+    /** Number of gadgets remaining in this workspace. */
+    gadgetCount: number;
+    /** Resources to review, without account handles, URLs or creation configuration. */
+    connections: {
+      /** Workspace-local connection identifier. */
+      id: WorkpieceId;
+      /** Display label for the resource. */
+      title: string;
+      /** How the connection is provisioned. */
+      kind: GatekeeperCreationSpec["type"];
+    }[];
+    /** All event and scheduled hooks, including disabled ones. */
+    hooks: BoundHookInfo[];
+  }>;
+
   /**
    * Enable the hook with the given ID, so callbacks begin flowing: a scheduled task needs it.
    * Until then the task does not run.
