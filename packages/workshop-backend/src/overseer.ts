@@ -16639,6 +16639,22 @@ class OverseerClientInterface extends RpcTarget implements Overseer {
     await this.impl.drainAutoApprovals(gatekeeperId);
   }
 
+  async previewWorkspaceHandoff() {
+    if (!this.isOwner || !this.impl.ownerId) {
+      throw new Error("Only the workspace owner can review a handoff.");
+    }
+    let storage = this.impl.storage;
+    return {
+      gadgetCount: [...storage.gadgets.list()].filter(record => record.type === "gadget").length,
+      connections: [...storage.gatekeepers.list()].map(record => ({
+        id: record.id,
+        title: record.resourceTitle || gatekeeperVendorId(record) || record.creationSpec.type,
+        kind: record.creationSpec.type,
+      })),
+      hooks: boundHookInfos(this.impl),
+    };
+  }
+
   async listHooks(): Promise<BoundHookInfo[]> {
     return boundHookInfos(this.impl);
   }
@@ -17905,6 +17921,7 @@ class UseOverseerInterface extends RpcTarget implements Overseer {
   async rejectAction(_id: number): Promise<void> { this.#deny(); }
   async acceptStagedActions(): Promise<{outcome: "applied" | "failed"}> { this.#deny(); }
   async discardStagedActions(): Promise<void> { this.#deny(); }
+  async previewWorkspaceHandoff(): Promise<never> { this.#deny(); }
   async listHooks(): Promise<BoundHookInfo[]> { this.#deny(); }
   async enableHook(_id: number): Promise<void> { this.#deny(); }
   async disableHook(_id: number): Promise<void> { this.#deny(); }

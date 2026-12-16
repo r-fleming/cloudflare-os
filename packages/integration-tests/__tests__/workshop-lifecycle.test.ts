@@ -202,6 +202,11 @@ it.concurrent("only the owner deletes a workspace, and later opens say why", asy
   }
   using collaboratorWorkspace = await collaboratorApi.openWorkspace(workspaceId);
 
+  await expect(collaboratorWorkspace.previewWorkspaceHandoff())
+      .rejects.toThrow("Only the workspace owner can review a handoff.");
+  const preview = await ownerWorkspace.previewWorkspaceHandoff();
+  expect(preview.hooks).toEqual(await ownerWorkspace.listHooks());
+  expect(preview.gadgetCount).toBe(0);
   await expect(collaboratorWorkspace.deleteSelf())
       .rejects.toThrow("Only the workspace owner can delete it.");
   const denied = await rejectedOpen(strangerApi, workspaceId);
