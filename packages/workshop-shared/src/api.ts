@@ -6686,6 +6686,25 @@ export interface Overseer extends RpcTarget {
    */
   listHooks(): Promise<BoundHookInfo[]>;
 
+  /** A planning request visible only to its owner and nominated full collaborator.
+   * Acknowledgement is not permission to change ownership or reconnect accounts. */
+  getHandoffRequest(): Promise<{
+    /** Opaque request id for optimistic concurrency, not a bearer grant. */
+    id: string;
+    /** Profile directly granted workspace access by the owner. */
+    recipient: string;
+    /** Deadline in milliseconds since the epoch. */
+    expires: number;
+    /** Whether the recipient confirmed readiness under normal workspace access checks. */
+    acknowledged: boolean;
+  } | null>;
+
+  /** Nominate one existing, directly invited builder for seven days. Grants no access. */
+  requestHandoff(recipient: string): Promise<void>;
+
+  /** Recipient confirms readiness, or either party withdraws the request. */
+  respondToHandoff(id: string, action: "acknowledge" | "withdraw"): Promise<void>;
+
   /** Owner-only, read-only inventory for planning a whole-workspace handoff. Includes
    * connections even when no gadget binds them. Does not authorize a transfer. */
   previewWorkspaceHandoff(): Promise<{
