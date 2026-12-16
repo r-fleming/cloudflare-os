@@ -140,6 +140,18 @@ describe("authorization", () => {
     expect(mgr.isCollaborator("a")).toBe(true);
   });
 
+  it("limits handoff to live direct owner grants for the whole workspace", () => {
+    let { storage, mgr } = makeManager();
+    seedCollaborator(storage, "builder", [userEdge(OWNER, "build")]);
+    seedCollaborator(storage, "indirect", [userEdge("builder", "build")]);
+    seedCollaborator(storage, "gadget", [gadgetEdge(OWNER, 2)]);
+    expect(mgr.handoffGrant("builder")).toEqual(expect.any(Number));
+    expect(mgr.getEffectiveAccess("indirect")).toEqual(BUILD);
+    for (let id of [OWNER, "indirect", "gadget", "unknown"]) {
+      expect(mgr.handoffGrant(id)).toBeUndefined();
+    }
+  });
+
   it("getEffectiveAccess returns build for the owner", () => {
     let { mgr } = makeManager();
     expect(mgr.getEffectiveAccess(OWNER)).toEqual(BUILD);

@@ -272,6 +272,18 @@ export class SharingManager {
   // ---------------------------------------------------------------------------------------
   // Authorization (used by Overseer.open())
 
+  // A nomination must never create or widen access. Require both a live workspace grant
+  // from the current owner and the normal sharing policy. The creation time ties a request
+  // to that grant, not just to a person who may later be re-invited.
+  handoffGrant(profileId: string): number | undefined {
+    if (profileId === this.ownerProfileId || this.getEffectiveAccess(profileId)?.role !== "build") {
+      return undefined;
+    }
+    let edge = this.storage.collaborators.get(profileId)?.addedBy.find(e =>
+        e.type === "user" && e.sharer === this.ownerProfileId && (e.role ?? "build") === "build");
+    return edge?.created.getTime();
+  }
+
   /**
    * True if `profileId` currently has a collaborator record. This only checks membership; use
    * `getEffectiveAccess()` to determine the actual access (and whether the record is still
