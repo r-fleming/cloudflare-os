@@ -167,6 +167,9 @@ const SHARE_LINK: ShareLinkInfo = {
 }
 
 type OverseerOverrides = {
+  getHandoffRequest?: Overseer['getHandoffRequest']
+  requestHandoff?: Overseer['requestHandoff']
+  respondToHandoff?: Overseer['respondToHandoff']
   requirements?: ObserverBindingNeed[]
   listObserverRequirements?: Overseer['listObserverRequirements']
   collaborators?: CollaboratorInfo[]
@@ -189,6 +192,9 @@ type OverseerOverrides = {
 
 function fakeOverseer(overrides: OverseerOverrides = {}): RpcStub<Overseer> {
   return {
+    getHandoffRequest: overrides.getHandoffRequest,
+    requestHandoff: overrides.requestHandoff,
+    respondToHandoff: overrides.respondToHandoff,
     listCollaborators: overrides.listCollaborators ?? (async () => overrides.collaborators ?? []),
     // A fresh array each call, as from the real RPC, so a test may grow the list it passed.
     listShareLinks: async () => [...overrides.shareLinks ?? []],
@@ -512,6 +518,34 @@ describe('ShareModal', () => {
   async function updateMetadata(metadata: WorkspaceMetadata) {
     await act(async () => { root!.render(renderTree(true, metadata)) })
   }
+
+  it('only nominates a directly invited builder and never shares to create eligibility', async () => {
+    const requestHandoff = vi.fn(async (_id: string) => {})
+    const addCollaborator = vi.fn<Overseer['addCollaborator']>()
+    const linked = collaborator('linked', 'Linked', { role: 'build' }, [
+      { type: 'shareKey', keyId: 'link', role: 'build', created: CREATED },
+    ])
+    const body = await render(fakeOverseer({
+      collaborators: [linked, GADGET_RECIPIENT, BUILD_MEMBER],
+      getHandoffRequest: async () => null, requestHandoff, addCollaborator,
+    }))
+    await act(async () => button(body, 'Check request').click())
+    expect([...body.querySelectorAll('button')].filter(b => b.textContent === 'Request handoff')).toHaveLength(1)
+    await act(async () => button(body, 'Request handoff').click())
+    expect(requestHandoff).toHaveBeenCalledWith(BUILD_MEMBER.profile.id)
+    expect(addCollaborator).not.toHaveBeenCalled()
+  })
+
+  it('does not show a readiness confirmation after a failed access check', async () => {
+    const body = await render(fakeOverseer({
+      getHandoffRequest: async () => ({ id: 'offer', recipient: CURRENT_USER.id, expires: Date.now() + 60000, acknowledged: false }),
+      respondToHandoff: async () => { throw new Error('Unavailable') },
+    }), fakeAuthenticatedApi(), { ...METADATA, owner: BUILD_MEMBER.profile })
+    await act(async () => button(body, 'Check request').click())
+    await act(async () => button(body, 'Confirm readiness').click())
+    expect(body.textContent).toContain('Could not confirm the request')
+    expect(body.textContent).not.toContain('Readiness confirmed')
+  })
 
   it('keeps Invite disabled until a recipient can be submitted', async () => {
     const rendered = await render(fakeOverseer())
