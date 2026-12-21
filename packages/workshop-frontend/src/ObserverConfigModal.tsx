@@ -84,7 +84,10 @@ function optionAccountId(options: AccountInfo[], value: unknown): number | undef
 
 // One verification refusal: which resource (omitted inside that resource's own row), the account
 // refused, and the free-text reason.
-function FailureNotice({ title, account, reason }: { title?: string, account: string, reason: string }) {
+function FailureNotice({ title, account, reason, resourceUrl }: {
+  title?: string, account: string, reason: string, resourceUrl?: string
+}) {
+  const spaceUrl = resourceUrl?.match(/^https:\/\/chat\.google\.com\/room\/[\w-]+(?=\/|[?#]|$)/)?.[0]
   return (
     <div className="flex items-start gap-2 px-3 py-2 rounded-md text-xs text-kumo-warning bg-kumo-warning-tint border border-kumo-warning/20">
       <Warning size={14} className="mt-0.5 shrink-0" />
@@ -93,6 +96,12 @@ function FailureNotice({ title, account, reason }: { title?: string, account: st
         <span className="font-medium">{account}</span>
         {' — '}
         {reason}
+        {spaceUrl && (
+          <p className="mt-1">
+            <a className="underline" href={spaceUrl} target="_blank" rel="noopener noreferrer">Open Google Chat</a>
+            {' '}with this account. If prompted, join the space, then verify again.
+          </p>
+        )}
       </div>
     </div>
   )
@@ -500,7 +509,7 @@ export default function ObserverConfigModal({
                         {failures.map(({ need, failure }) => (
                           <FailureNotice key={need.gatekeeperId} title={need.resourceTitle}
                             account={accountLabel(accounts.get(failure.accountId), failure.accountId)}
-                            reason={failure.reason} />
+                            reason={failure.reason} resourceUrl={need.resourceUrl} />
                         ))}
                       </div>
                     )}
@@ -612,7 +621,7 @@ export default function ObserverConfigModal({
                               {need.failure && (
                                 <FailureNotice
                                   account={accountLabel(accounts.get(need.failure.accountId), need.failure.accountId)}
-                                  reason={need.failure.reason} />
+                                  reason={need.failure.reason} resourceUrl={need.resourceUrl} />
                               )}
                             </li>
                           ))}
