@@ -400,7 +400,17 @@ export type ChatMembershipRaw = {
   role?: string;
   member?: ChatUserRaw;
   groupMember?: { name?: string };
+  createTime?: string;
 };
+
+/** A membership with when Google created it, kept internally to undo additions safely. */
+export type ChatMembershipRecord = { membership: ChatMembership; createTime?: string };
+
+function chatMembershipRecord(raw: ChatMembershipRaw): ChatMembershipRecord | null {
+  const membership = chatMembershipFromRaw(raw);
+  if (!membership) return null;
+  return typeof raw.createTime === "string" ? { membership, createTime: raw.createTime } : { membership };
+}
 
 export type ChatReactionRaw = {
   name?: string;
@@ -1124,12 +1134,21 @@ export class ChatApi {
 
   /** Returns null when the named user is not a member of the space or does not exist. */
   async getMembership(spaceName: string, user: string): Promise<ChatMembership | null> {
+    return (await this.getMembershipRecord(spaceName, user))?.membership ?? null;
+  }
+
+  /**
+   * {@link getMembership} with when the membership was created, which tells a membership this
+   * gatekeeper created apart from a later one of the same person: a membership's name is the
+   * person's user ID, so someone removed who rejoins has the same name again.
+   */
+  async getMembershipRecord(spaceName: string, user: string): Promise<ChatMembershipRecord | null> {
     const spaceId = chatSpaceId(spaceName);
     // A person's membership ID is their user ID.
     const member = chatUserName(user).slice("users/".length);
     try {
-      return chatMembershipFromRaw(await this.#request<ChatMembershipRaw>(
-        "members.get", `/spaces/${spaceId}/members/${encodeURIComponent(member)}`)) ?? null;
+      return chatMembershipRecord(await this.#request<ChatMembershipRaw>(
+        "members.get", `/spaces/${spaceId}/members/${encodeURIComponent(member)}`));
     } catch (error) {
       // 404 is "not a member".
       if (isChatUserNotFound(error)) return null;
@@ -1149,16 +1168,16 @@ export class ChatApi {
   async createMembership(
     spaceName: string, user: string,
     options: { beforeSend?: (afterUncertainAttempt: boolean) => Promise<void> } = {},
-  ): Promise<ChatMembership> {
+  ): Promise<ChatMembershipRecord> {
     const spaceId = chatSpaceId(spaceName);
     const raw = await this.#request<ChatMembershipRaw>("members.create", `/spaces/${spaceId}/members`, {
       method: "POST",
       body: JSON.stringify({ member: { name: chatUserName(user), type: "HUMAN" } }),
       ...(options.beforeSend ? { beforeSend: options.beforeSend } : {}),
     });
-    const membership = chatMembershipFromRaw(raw);
-    if (!membership) throw new Error("Google Chat returned a membership with no member.");
-    return membership;
+    const record = chatMembershipRecord(raw);
+    if (!record) throw new Error("Google Chat returned a membership with no member.");
+    return record;
   }
 
   /**

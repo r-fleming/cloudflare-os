@@ -11,7 +11,7 @@ import {
   driveResourceUrl, grantedResourceUrlPatterns, groupResourceUrl, hasDriveResourceGrant, isPrivateGrant,
   nativeFileUrl, parseResourceUrl,
   recordedResourceUrlPatterns, resourceUrlPatternsToOAuthScopes, resourcesCoveredByScopes,
-  validateResourceUrlPatterns, withDriveWrites, CHAT_MEMBERS_GRANT, withChatMembers,
+  validateResourceUrlPatterns, withDriveWrites, CHAT_MEMBERS_GRANT, chatMembersEnabled, withChatMembers,
 } from "../src/resources";
 import type { DriveResourceTarget } from "../src/resources";
 
@@ -1413,5 +1413,15 @@ describe("the Chat members grant", () => {
     expect(grantedResourceUrlPatterns(declined)).not.toContain(CHAT_MEMBERS_GRANT);
     expect(grantedResources(declined)).toEqual([ACCOUNT]);
     expect(recordedResourceUrlPatterns(declined)).toContain(CHAT_MEMBERS_GRANT);
+  });
+
+  it("is turned on only by GOOGLE_CHAT_MEMBERS=on", () => {
+    for (let value of ["on", " ON ", "On"]) {
+      expect(chatMembersEnabled({ GOOGLE_CHAT_MEMBERS: value }), value).toBe(true);
+    }
+    expect(chatMembersEnabled({})).toBe(false);
+    for (let value of ["", "off", "true", "1", "yes"]) {
+      expect(chatMembersEnabled({ GOOGLE_CHAT_MEMBERS: value }), value).toBe(false);
+    }
   });
 });

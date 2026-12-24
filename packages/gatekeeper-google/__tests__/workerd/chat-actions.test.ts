@@ -30,6 +30,7 @@ type TestHooks = {
       facetName: string, id: string, props: GoogleChatGatekeeperImplProps,
       actionId: number): ReturnType<GoogleChatGatekeeperImpl["rejectAction"]>;
   failNextObservation(queueId: string, title: string): void;
+  chatSetEnv(facetName: string, id: string, props: GoogleChatGatekeeperImplProps, vars: Record<string, string>): Promise<void>;
   chatStorageKeys(facetName: string, id: string, props: GoogleChatGatekeeperImplProps, prefix: string): Promise<string[]>;
   chatAgeAttachments(facetName: string, id: string, props: GoogleChatGatekeeperImplProps, ms: number): Promise<void>;
   pauseActionSubmission(queueId: string): void;
@@ -158,6 +159,16 @@ function chatBackend() {
     setupOmits: [] as string[],
     /** Create setup conversations but lose their responses with this status until cleared. */
     setupFailure: 0,
+    /** Each `member.name` a members.create was sent for, in order. */
+    memberCreates: [] as string[],
+    /** People whose members.create Chat refuses, as for someone outside an internal-only space. */
+    memberRefusals: new Set<string>(),
+    /** Add members but lose the responses with this status until cleared. */
+    loseMemberCreate: 0,
+    /** Each membership name a members.delete was sent for. */
+    memberDeletes: [] as string[],
+    /** Refuse members.delete with this status until cleared. */
+    memberDeleteFailure: 0,
   };
   const storedText = (formattedText: string) => ({formattedText, text: state.renderText(formattedText)});
   const joinLater = () => {
@@ -268,6 +279,19 @@ function chatBackend() {
         .map(message => ({message}))});
     }
     const membersOf = /^\/v1\/(spaces\/[^/]+)\/members$/.exec(url.pathname)?.[1];
+    if (membersOf && method === "POST") {
+      const {member} = JSON.parse(init.body as string) as {member: {name: string; type: string}};
+      const ref = member.name.slice("users/".length);
+      const id = state.directory.find(person => person.email === ref)?.id ?? ref;
+      state.memberCreates.push(member.name);
+      if (state.memberRefusals.has(member.name)) return json({error: {status: "PERMISSION_DENIED"}}, 403);
+      const name = `${SPACE_NAME}/members/${id}`;
+      if (state.members.some(item => item.name === name)) return json({error: {status: "ALREADY_EXISTS"}}, 409);
+      const created = {...joined(id), createTime: new Date(Date.now() + state.memberCreates.length).toISOString()};
+      state.members.push(created);
+      if (state.loseMemberCreate) return json({}, state.loseMemberCreate);
+      return json(created);
+    }
     if (membersOf) {
       state.memberRequests++;
       const rejected = new Headers(init.headers).get("Authorization") === `Bearer ${state.membersRejectedToken}`;
@@ -280,6 +304,13 @@ function chatBackend() {
       const member = decodeURIComponent(url.pathname.split("/").at(-1)!);
       const id = state.directory.find(person => person.email === member)?.id ?? member;
       const membership = state.members.find(item => item.name === `${SPACE_NAME}/members/${id}`);
+      if (method === "DELETE") {
+        if (!membership) return json({}, 404);
+        state.memberDeletes.push(membership.name!);
+        if (state.memberDeleteFailure) return json({error: {status: "PERMISSION_DENIED"}}, state.memberDeleteFailure);
+        state.members.splice(state.members.indexOf(membership), 1);
+        return json({});
+      }
       return membership ? json(membership) : json({}, 404);
     }
     if (url.pathname === `/v1/spaces/${SPACE_ID}/messages`) {
@@ -468,6 +499,25 @@ function chatHarness(
     setToken: (token: string) => runInDurableObject(userObject, (_instance: unknown, state: DurableObjectState) => {
       state.storage.kv.put("accessToken", {token, expires: new Date(Date.now() + 3_600_000)});
     }),
+    /**
+     * Let the binding add people: the deployment turns it on (unless `enabled` is false), and the
+     * account holds the `chat.memberships` scope (unless `grant` is false).
+     */
+    allowAddingPeople: async ({enabled = true, grant = true}: {enabled?: boolean; grant?: boolean} = {}) => {
+      await ready;
+      if (grant) {
+        await runInDurableObject(userObject, (_instance: unknown, state: DurableObjectState) => {
+          state.storage.kv.put("grantedScopes", [
+            "https://www.googleapis.com/auth/chat.spaces.readonly",
+            "https://www.googleapis.com/auth/chat.messages",
+            "https://www.googleapis.com/auth/chat.memberships",
+          ]);
+        });
+      }
+      if (enabled) {
+        await runHook(hook, instance => instance.chatSetEnv(facetName, id, props, {GOOGLE_CHAT_MEMBERS: "on"}));
+      }
+    },
     session: () => ready.then(() => hook.openChatSession(facetName, id, props, queueId)),
     account: () => ready.then(() => hook.openChatAccountSession(facetName, id, props, queueId)),
     thread: () => ready.then(() => hook.openChatThreadSession(facetName, id, props, queueId)),
@@ -2605,5 +2655,153 @@ describe("Google Chat attachments", () => {
     expect(await kept(chat)).not.toEqual([]);
     await chat.rejectAction(1);
     expect(await kept(chat)).toEqual([]);
+  });
+});
+
+describe("adding people to a conversation", () => {
+  /** A space with the connected user and one other person in it, Grace's profile visible. */
+  const members = () => {
+    const backend = chatBackend();
+    backend.state.members.push(joined("subject-a"), joined("111"));
+    backend.state.profiles["222"] = "Grace Hopper";
+    return backend;
+  };
+
+  it("queues an addition named for the reviewer, simulates it, and adds people only once approved", async () => {
+    const backend = members();
+    const chat = chatHarness(backend);
+    await chat.allowAddingPeople();
+    using space = await chat.session();
+    const pending = await space.addMembers(["users/222", " Bo@Example.com ", "users/111"]);
+    // Someone already there is left out of the approval.
+    expect(pending.map(member => member.pending)).toEqual([true, true]);
+    const [submission] = (await chat.readQueue()).submissions;
+    expect(submission.description).toMatchObject({
+      actionKind: {tag: "chatAddMembers"}, autoApprovable: false,
+    });
+    const text = JSON.stringify(submission.description);
+    expect(text).toContain("Grace Hopper (222)");
+    expect(text).toContain("bo@example.com");
+    expect(text).not.toContain("(111)");
+    expect(backend.state.memberCreates).toEqual([]);
+
+    using cursor = await space.listMembers();
+    using page = await cursor.next();
+    expect(page!.filter(member => member.pending)).toHaveLength(2);
+    expect(await space.findMember("users/222")).toMatchObject({pending: true, state: "invited"});
+    // Naming them again queues nothing more.
+    await expect(Promise.resolve(space.addMembers(["users/222"]))).rejects.toThrow(/already in this conversation or queued/);
+
+    await chat.applyAction(submission.actionId);
+    expect(backend.state.memberCreates).toEqual(["users/222", "users/bo@example.com"]);
+    expect(await space.findMember("users/222")).not.toHaveProperty("pending");
+  });
+
+  it("refuses, queueing nothing, when the deployment or the account doesn't allow it, or in a DM", async () => {
+    const off = chatHarness(members());
+    await off.allowAddingPeople({enabled: false});
+    using offSpace = await off.session();
+    await expect(Promise.resolve(offSpace.addMembers(["users/222"]))).rejects.toThrow(/isn't turned on for this deployment/);
+    expect((await off.readQueue()).submissions).toEqual([]);
+
+    const ungranted = chatHarness(members());
+    await ungranted.allowAddingPeople({grant: false});
+    using ungrantedSpace = await ungranted.session();
+    await expect(Promise.resolve(ungrantedSpace.addMembers(["users/222"]))).rejects.toThrow(/Reconnect Google Chat/);
+    expect((await ungranted.readQueue()).submissions).toEqual([]);
+
+    const dmBackend = members();
+    dmBackend.state.spaceType = "DIRECT_MESSAGE";
+    const dm = chatHarness(dmBackend);
+    await dm.allowAddingPeople();
+    using dmSpace = await dm.session();
+    await expect(Promise.resolve(dmSpace.addMembers(["users/222"]))).rejects.toThrow(/direct message/);
+    await expect(Promise.resolve(dmSpace.addMembers(["users/subject-a"]))).rejects.toThrow(/Leave yourself out/);
+    expect((await dm.readQueue()).submissions).toEqual([]);
+  });
+
+  it("keeps an approved addition pending while the deployment has it turned off", async () => {
+    const backend = members();
+    const chat = chatHarness(backend);
+    await chat.allowAddingPeople();
+    using space = await chat.session();
+    await space.addMembers(["users/222"]);
+    await chat.restart(); // The facet restarts with the deployment's own variables: off.
+    await expect(chat.applyAction(1)).rejects.toThrow(/isn't turned on/);
+    expect(backend.state.memberCreates).toEqual([]);
+  });
+
+  it("claims a lost create on retry without adding anyone twice, and reverts exactly those people", async () => {
+    const backend = members();
+    const chat = chatHarness(backend);
+    await chat.allowAddingPeople();
+    using space = await chat.session();
+    await space.addMembers(["users/222", "users/333"]);
+    backend.state.loseMemberCreate = 500;
+    await expect(chat.applyAction(1)).rejects.toThrow();
+    backend.state.loseMemberCreate = 0;
+    await chat.applyAction(1);
+    expect(backend.state.memberCreates).toEqual(["users/222", "users/333"]);
+    await expect(chat.revertAction(1)).resolves.toBeUndefined();
+    expect(backend.state.memberDeletes.toSorted())
+      .toEqual([`${SPACE_NAME}/members/222`, `${SPACE_NAME}/members/333`]);
+  });
+
+  it("leaves alone someone who joined on their own, before the apply or by rejoining after it", async () => {
+    const backend = members();
+    const chat = chatHarness(backend);
+    await chat.allowAddingPeople();
+    using space = await chat.session();
+    await space.addMembers(["users/222", "users/333", "users/444"]);
+    backend.state.members.push(joined("222"));
+    await chat.applyAction(1);
+    expect(backend.state.memberCreates).toEqual(["users/333", "users/444"]);
+    // 444 leaves and is added back by someone else: the same membership name, a later createTime.
+    const rejoined = backend.state.members.find(member => member.name === `${SPACE_NAME}/members/444`)!;
+    rejoined.createTime = new Date(Date.now() + 60_000).toISOString();
+    expect(await chat.revertAction(1)).toMatchObject({message: expect.stringMatching(/rejoined on their own/)});
+    expect(backend.state.memberDeletes).toEqual([`${SPACE_NAME}/members/333`]);
+  });
+
+  it("removes whoever a partly applied addition added when it is rejected", async () => {
+    const backend = members();
+    const chat = chatHarness(backend);
+    await chat.allowAddingPeople();
+    using space = await chat.session();
+    await space.addMembers(["users/222", "users/333"]);
+    backend.state.memberRefusals.add("users/333");
+    await expect(chat.applyAction(1)).rejects.toThrow(/Added 1 of 2 people/);
+    await chat.rejectAction(1);
+    expect(backend.state.memberDeletes).toEqual([`${SPACE_NAME}/members/222`]);
+    expect(await chat.storageKeys("chat:memberProgress:")).toEqual([]);
+  });
+
+  it("keeps a rejected partial addition pending when someone it added can't be removed", async () => {
+    const backend = members();
+    const chat = chatHarness(backend);
+    await chat.allowAddingPeople();
+    using space = await chat.session();
+    await space.addMembers(["users/222", "users/333"]);
+    backend.state.memberRefusals.add("users/333");
+    await expect(chat.applyAction(1)).rejects.toThrow(/Added 1 of 2/);
+    backend.state.memberDeleteFailure = 403;
+    await expect(chat.rejectAction(1)).rejects.toThrow(/already added some people/);
+    backend.state.memberDeleteFailure = 0;
+    await chat.rejectAction(1);
+    expect(backend.state.members.some(member => member.name === `${SPACE_NAME}/members/222`)).toBe(false);
+  });
+
+  it("reports people a revert couldn't remove, so it can be retried", async () => {
+    const backend = members();
+    const chat = chatHarness(backend);
+    await chat.allowAddingPeople();
+    using space = await chat.session();
+    await space.addMembers(["users/222"]);
+    await chat.applyAction(1);
+    backend.state.memberDeleteFailure = 403;
+    expect(await chat.revertAction(1)).toMatchObject({message: expect.stringMatching(/Couldn't remove 1/), canRetry: true});
+    backend.state.memberDeleteFailure = 0;
+    await expect(chat.revertAction(1)).resolves.toBeUndefined();
+    expect(backend.state.members.some(member => member.name === `${SPACE_NAME}/members/222`)).toBe(false);
   });
 });

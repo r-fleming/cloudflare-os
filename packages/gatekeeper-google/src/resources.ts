@@ -661,6 +661,16 @@ export function withChatMembers(resourceUrlPatterns: readonly string[]): string[
     : [...resourceUrlPatterns];
 }
 
+/**
+ * Whether this deployment lets Chat bindings add people, from the Worker's `GOOGLE_CHAT_MEMBERS`:
+ * only `on` (trimmed, in any case) allows it. Unset, empty or anything else keeps it off, so no
+ * consent asks Google for `chat.memberships` and every `addMembers()` is refused, until whoever
+ * deploys has added the scope to the OAuth app's consent screen and turned it on.
+ */
+export function chatMembersEnabled(env: { GOOGLE_CHAT_MEMBERS?: string }): boolean {
+  return env.GOOGLE_CHAT_MEMBERS?.trim().toLowerCase() === "on";
+}
+
 /** Rejects any pattern that is not a known grantable resource or private grant. */
 export function validateResourceUrlPatterns(resourceUrlPatterns: readonly string[]): void {
   let unknown = resourceUrlPatterns.filter(pattern => !KNOWN_RESOURCE_PATTERNS.has(pattern));

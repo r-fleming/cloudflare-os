@@ -564,7 +564,10 @@ export interface ChatSpace extends RpcTarget {
    * people it adds appear in `listMembers()` and `findMember()` with `pending: true` and state
    * `"invited"`. Once applied, Google adds each person directly or invites them, depending on the
    * space and their settings. New members can usually read the conversation's earlier messages.
-   * Reverting the approved action removes exactly the people it added.
+   * Reverting the approved action removes exactly the people it added, except anyone who has
+   * since left and rejoined on their own.
+   *
+   * A deployment may have adding people turned off, in which case this always throws saying so.
    *
    * Throws for a direct message, which can't gain members (use `ChatSession.sendDirectMessage()`
    * with everyone to start a group chat instead), and when the connection wasn't allowed to manage

@@ -6,7 +6,8 @@ import {
 /**
  * No `vars`: `GOOGLE_DRIVE_ACCESS` (`write`, the default, or `read`) has an in-code default. A
  * deployment sets it to `read` to keep every Google Drive connection read-only. So has `PDF_OCR`,
- * which a deployment sets to `false` to have no PDF page read by a vision model.
+ * which a deployment sets to `false` to have no PDF page read by a vision model. And so has
+ * `GOOGLE_CHAT_MEMBERS`, off unless set to `on`, which lets Chat bindings add people to conversations.
  */
 export default defineGadgetsWorker({
   name: "gatekeeper-google",

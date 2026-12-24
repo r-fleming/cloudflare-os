@@ -27,9 +27,10 @@
 // queued writes had already landed; chat-state.ts owns that simulation.
 //
 // The only membership change is adding people to an existing space or group chat
-// (ChatSpace.addMembers), its own approval kind and never auto-approvable. It needs the private
-// Chat members grant (see CHAT_MEMBERS_GRANT), checked at queue and at apply time, and its revert
-// removes exactly the memberships it created.
+// (ChatSpace.addMembers), its own approval kind and never auto-approvable. It needs the deployment
+// to turn it on (GOOGLE_CHAT_MEMBERS) and the private Chat members grant (see CHAT_MEMBERS_GRANT),
+// both checked at queue and at apply time. Its revert, and a reject after a partial apply, remove
+// exactly the memberships it created, unless the person has since left and rejoined.
 
 import { DurableObject, RpcStub, RpcTarget, restore } from "cloudflare:workers";
 import { validateRpc } from "capnweb-validate";
@@ -65,7 +66,7 @@ import type {
   ChatSendOptions, ChatSpace, ChatSpaceEntry, ChatSpaceInfo, ChatSubscribeOptions, ChatUser, ChatThread,
   ChatThreadEntry, ChatThreadInfo, ChatWindow,
 } from "./chat-types";
-import type { ChatAttachmentDataRef, ChatMessageRaw } from "./chat-api";
+import type { ChatAttachmentDataRef, ChatMembershipRecord, ChatMessageRaw } from "./chat-api";
 import type { ChatHookDelivery, ChatHookParams, ChatMessageHookTarget } from "./chat-hooks";
 import { chatHooksConfigured, type PushHooksEnv } from "./pubsub-push";
 import { getGoogleAccountProfile } from "./google-api";
@@ -76,11 +77,11 @@ import { verifyGoogleSubresourceAccess, type GoogleVerifierApi } from "./google-
 import CHAT_TYPES_CODE from "./chat-types.txt";
 import { describeConversation, needsDescription, participantNames } from "./chat-names";
 import { obsContext } from "./observability";
-import { CHAT_MEMBERS_GRANT } from "./resources";
+import { CHAT_MEMBERS_GRANT, chatMembersEnabled } from "./resources";
 
 const logger = obsContext.createLogger({ component: "gatekeeper.google.chat", vendorId: "google" });
 
-type Env = Cloudflare.Env & PushHooksEnv;
+type Env = Cloudflare.Env & PushHooksEnv & { GOOGLE_CHAT_MEMBERS?: string };
 
 export type GoogleChatGatekeeperImplProps = {
   userObjectId: string;
@@ -155,8 +156,14 @@ type ChatRevertInfo =
   | { type: "updatedMessage"; messageName: string; previousText: string; text: string }
   | { type: "addedReaction"; reactionName: string }
   | { type: "removedReaction"; messageName: string; emoji: string }
-  /** The `spaces/{space}/members/{member}` names of exactly the memberships an action created. */
-  | { type: "addedMembers"; membershipNames: string[] };
+  /** Exactly the memberships an action created, each with Google's creation time when known. */
+  | { type: "addedMembers"; members: AddedMembership[] };
+
+/**
+ * A membership an addition created: its `spaces/{space}/members/{member}` name, and when Google
+ * created it, which an undo compares so as not to remove someone who left and rejoined on their own.
+ */
+type AddedMembership = { name: string; createTime?: string };
 
 type RevertResult = void | { message?: string; canRetry?: boolean; restart?: boolean };
 
@@ -375,11 +382,11 @@ class ChatStore {
    * How far applying an addition of people has got: the memberships it created, and the person
    * whose create was sent with no answer yet, whose membership a retry then counts as its own.
    */
-  memberProgress(id: number): { added: string[]; inFlight?: string } {
-    return this.#kv.get<{ added: string[]; inFlight?: string }>(`chat:memberProgress:${id}`) ?? { added: [] };
+  memberProgress(id: number): { added: AddedMembership[]; inFlight?: string } {
+    return this.#kv.get<{ added: AddedMembership[]; inFlight?: string }>(`chat:memberProgress:${id}`) ?? { added: [] };
   }
 
-  setMemberProgress(id: number, progress: { added: string[]; inFlight?: string }): void {
+  setMemberProgress(id: number, progress: { added: AddedMembership[]; inFlight?: string }): void {
     this.#kv.put(`chat:memberProgress:${id}`, progress);
   }
 
@@ -516,8 +523,11 @@ type ChatContext = {
   readonly boundSpace?: string;
   /** Immutable thread boundary inherited by every capability descended from a thread. */
   readonly boundThread?: string;
-  /** Whether the account holds the Chat members grant, read live so a withdrawal counts at once. */
-  holdsMembersGrant(): Promise<boolean>;
+  /**
+   * Why this connection cannot add people now, if it cannot: the deployment, the kind of
+   * connection, or the account's Chat members grant, read live so a withdrawal counts at once.
+   */
+  membersRefusal(): Promise<string | undefined>;
   /** Bind a hook on new messages in a conversation, or in one of its threads. */
   subscribe(spaceName: string, threadName: string | undefined, hook: RpcStub<ChatMessageHookTarget>,
             options: ChatSubscribeOptions): Promise<void>;
@@ -841,6 +851,46 @@ async function deleteMessageIfPresent(api: ChatApi, pacer: SpaceWritePacer, mess
   }
 }
 
+/**
+ * Remove exactly the memberships an addition created, to revert it or to roll back the part of it
+ * applied before it was rejected. Someone already gone counts as removed. Someone whose membership
+ * Google now dates differently left and rejoined on their own, so is not this change's to remove.
+ */
+async function removeAddedMembers(
+  api: ChatApi, pacer: SpaceWritePacer, members: readonly AddedMembership[],
+): Promise<RevertResult> {
+  const refused: string[] = [];
+  let rejoined = 0;
+  for (const { name, createTime } of members) {
+    const spaceName = name.slice(0, name.indexOf("/members/"));
+    const user = `users/${name.slice(name.indexOf("/members/") + "/members/".length)}`;
+    try {
+      const current = await api.getMembershipRecord(spaceName, user);
+      if (!current || current.membership.state === "notMember") continue;
+      if (createTime !== undefined && current.createTime !== undefined && current.createTime !== createTime) {
+        rejoined++;
+        continue;
+      }
+      // Several writes in a row, so each waits its turn, as a send's uploads do.
+      await pacer.run(spaceName, () => api.deleteMembership(name));
+    } catch (error) {
+      if (!(error instanceof ChatApiError) || error.status !== 403) throw error;
+      refused.push(name);
+    }
+  }
+  const notes: string[] = [];
+  if (rejoined > 0) {
+    notes.push(`${rejoined === 1 ? "1 person" : `${rejoined} people`} left and rejoined on their own since, ` +
+      "so they were left in.");
+  }
+  if (refused.length > 0) {
+    notes.push(`Couldn't remove ${refused.length} of the people this change added, either because this ` +
+      "connection may no longer manage members (reconnect Google Chat to allow it) or because they " +
+      "now manage the conversation. Remove them in Google Chat.");
+  }
+  return notes.length > 0 ? { message: notes.join(" "), ...(refused.length > 0 ? { canRetry: true } : {}) } : undefined;
+}
+
 /** Undo one applied change. A target deleted in Google Chat throws, leaving nothing to undo. */
 async function undo(
   api: ChatApi, pacer: SpaceWritePacer, self: ChatUser, info: ChatRevertInfo,
@@ -885,28 +935,8 @@ async function undo(
         await api.createReaction(info.messageName, info.emoji);
       }
       return;
-    case "addedMembers": {
-      // Exactly the memberships the action created: never anyone who was already there.
-      const left: string[] = [];
-      for (const name of info.membershipNames) {
-        try {
-          // Several writes in a row, so each waits its turn, as a send's uploads do.
-          await pacer.run(name.slice(0, name.indexOf("/members/")), () => api.deleteMembership(name));
-        } catch (error) {
-          if (!(error instanceof ChatApiError) || error.status !== 403) throw error;
-          left.push(name);
-        }
-      }
-      if (left.length > 0) {
-        return {
-          message: `Couldn't remove ${left.length} of the people this change added, either because this ` +
-            "connection may no longer manage members (reconnect Google Chat to allow it) or because they " +
-            "now manage the conversation. Remove them in Google Chat.",
-          canRetry: true,
-        };
-      }
-      return;
-    }
+    case "addedMembers":
+      return removeAddedMembers(api, pacer, info.members);
     default:
       info satisfies never;
       throw new Error("Unknown Google Chat revert record.");
@@ -1021,11 +1051,25 @@ const personLabel = (person: ChatNewConversation["members"][number]) => person.n
   ? person.email ? `${person.name} <${person.email}>` : `${person.name} (${person.id})`
   : person.email ?? person.id;
 
-/** Most people one call may add to a conversation, which keeps each approval readable. */
+/**
+ * Most people one call may add to a conversation. Each is checked and added one request at a time
+ * (Chat allows 15 member reads a second per conversation, and paces writes), so this keeps both
+ * the approval a reviewer reads and the apply short. Chat's own limits are far higher.
+ */
 const MAX_ADDED_MEMBERS = 20;
 
 const RECONNECT_FOR_MEMBERS = "This Google Chat connection wasn't allowed to add people to conversations. " +
   "Reconnect Google Chat and allow managing members to turn it on.";
+
+const MEMBERS_DISABLED = "Adding people to Google Chat conversations isn't turned on for this deployment.";
+
+const MEMBERS_ON_APP = "A Chat bot connection can't add people to conversations.";
+
+/** An addition's record of a membership it created. */
+const addedMembership = (record: ChatMembershipRecord): AddedMembership => ({
+  name: record.membership.id,
+  ...(record.createTime !== undefined ? { createTime: record.createTime } : {}),
+});
 
 /**
  * Queue adding people to a space or group chat, returning how they read while pending. People
@@ -1048,7 +1092,8 @@ async function queueAddMembers(
     throw new Error("Leave yourself out: you are already in this conversation.");
   }
   if (users.includes("users/all")) throw new Error("Name each person to add.");
-  if (!await ctx.holdsMembersGrant()) throw new Error(RECONNECT_FOR_MEMBERS);
+  const refusal = await ctx.membersRefusal();
+  if (refusal !== undefined) throw new Error(refusal);
 
   const info = await ctx.api.getSpace(spaceName);
   if (info.type === "directMessage") {
@@ -1073,6 +1118,14 @@ async function queueAddMembers(
   }
 
   const recipient = await describeConversation(ctx.api, info, ctx.self.id);
+  // Name each person a reviewer is asked about: an email reads as itself, and a user ID by the
+  // profile name the connected account can see, when it can see one.
+  const names = await ctx.api.profileNames(toAdd);
+  const peopleLabels = toAdd.map(user => {
+    const ref = user.slice("users/".length);
+    const name = names.get(user);
+    return name ? `${plainInline(name)} (${ref})` : ref;
+  });
   const action: ChatAddMembersAction = { type: "addMembers", spaceName, members: toAdd, submittedAt: Date.now() };
   const count = toAdd.length === 1 ? "1 person" : `${toAdd.length} people`;
   const id = await submitChatAction(ctx, action, {
@@ -1081,7 +1134,7 @@ async function queueAddMembers(
       `Add ${count} to ${spaceLabel(recipient)} as ${userLabel(ctx.self)}. Depending on the conversation ` +
       "and their settings, Google adds each person directly or invites them. New members can usually " +
       "read the conversation's earlier messages.")
-      .list("People", toAdd.map(user => user.slice("users/".length)))
+      .list("People", peopleLabels)
       .finish(),
     implementsRevert: true,
     actionKind: ADD_MEMBERS_ACTION,
@@ -1911,8 +1964,7 @@ export class GoogleChatGatekeeperImpl
   #settingUp = new SingleFlight();
   #spaceWrites = new SpaceWritePacer();
   #tokens = new AccessTokenCache(async opts => {
-    const account = this.ctx.exports.UserAccount.get(
-      this.ctx.exports.UserAccount.idFromString(this.ctx.props.userObjectId));
+    const account = this.#account();
     let token = await account.getAccessToken(opts);
     // Every newly loaded token is checked before either Chat or People can use it, including a
     // refresh on a live session. A reconnect must never silently change this binding's authority.
@@ -1933,11 +1985,34 @@ export class GoogleChatGatekeeperImpl
     return new ChatApi(opts => this.#tokens.get(opts));
   }
 
-  /** Whether the account holds {@link CHAT_MEMBERS_GRANT}, asked of it each time. */
+  #account() {
+    return this.ctx.exports.UserAccount.get(this.ctx.exports.UserAccount.idFromString(this.ctx.props.userObjectId));
+  }
+
+  /**
+   * Whether the account holds {@link CHAT_MEMBERS_GRANT}, read live so a withdrawal counts at once.
+   *
+   * As with Drive's writes grant, an account that does not is asked for its token past this
+   * binding's memo of it: a disconnected account records no grant either, and reconnecting to
+   * allow adding people cannot restore its connection, so the action fails there as every read of
+   * the binding does, rather than name that step.
+   */
   async #holdsMembersGrant(): Promise<boolean> {
-    const account = this.ctx.exports.UserAccount.get(
-      this.ctx.exports.UserAccount.idFromString(this.ctx.props.userObjectId));
-    return (await account.getGrantedResourceUrlPatterns()).includes(CHAT_MEMBERS_GRANT);
+    if ((await this.#account().getGrantedResourceUrlPatterns()).includes(CHAT_MEMBERS_GRANT)) return true;
+    await this.#tokens.get({ reloadStored: true });
+    return false;
+  }
+
+  /** See {@link ChatContext.membersRefusal}: asked when an addition is queued and again when applied. */
+  async #membersRefusal(): Promise<string | undefined> {
+    if (!chatMembersEnabled(this.env)) return MEMBERS_DISABLED;
+    // TODO(cloudflare/cloudflare-os#1479): read `this.ctx.props.app` directly once Chat bot
+    // connections land. Until then this checks for the prop by name, so whichever change merges
+    // second cannot silently let a bot connection add people: its apply and undo would switch to
+    // the app's credentials, and its hooks fire on messages from anyone in the conversation.
+    if ((this.ctx.props as { app?: unknown }).app !== undefined) return MEMBERS_ON_APP;
+    if (!await this.#holdsMembersGrant()) return RECONNECT_FOR_MEMBERS;
+    return undefined;
   }
 
   #boundSpaceName(): string | undefined {
@@ -2066,7 +2141,7 @@ export class GoogleChatGatekeeperImpl
       store: new ChatStore(this.ctx.storage),
       self,
       ...(boundSpace !== undefined ? { boundSpace } : {}),
-      holdsMembersGrant: () => this.#holdsMembersGrant(),
+      membersRefusal: () => this.#membersRefusal(),
       subscribe: (spaceName, threadName, hook, options) =>
         this.#subscribe(queue, self, spaceName, threadName, hook, options),
     };
@@ -2321,7 +2396,10 @@ export class GoogleChatGatekeeperImpl
         const { spaceName } = action;
         requireInScope(scope, spaceName);
         if (scope.boundThread !== undefined) throw new Error("A thread binding can't add people to its conversation.");
-        if (!await this.#holdsMembersGrant()) throw new Error(RECONNECT_FOR_MEMBERS);
+        // Pending stays pending: a deployment that turns this off, or an account that withdrew the
+        // grant, sends nothing, and an approval after either is restored applies it.
+        const refusal = await this.#membersRefusal();
+        if (refusal !== undefined) throw new Error(refusal);
         if ((await api.getSpace(spaceName)).type === "directMessage") {
           throw new Error("People can't be added to a direct message.");
         }
@@ -2331,22 +2409,25 @@ export class GoogleChatGatekeeperImpl
         // revert will not remove them.
         const progress = store.memberProgress(actionId);
         const added = [...progress.added];
+        const owns = (name: string) => added.some(entry => entry.name === name);
         try {
           for (const member of action.members) {
-            const existing = await api.getMembership(spaceName, member);
-            if (existing && existing.state !== "notMember") {
-              if (progress.inFlight === member && !added.includes(existing.id)) added.push(existing.id);
+            const existing = await api.getMembershipRecord(spaceName, member);
+            if (existing && existing.membership.state !== "notMember") {
+              if (progress.inFlight === member && !owns(existing.membership.id)) {
+                added.push(addedMembership(existing));
+              }
               continue;
             }
             store.setMemberProgress(actionId, { added, inFlight: member });
-            let created: ChatMembership | undefined;
+            let created: ChatMembershipRecord | undefined;
             try {
               created = await this.#spaceWrites.run(spaceName, () => api.createMembership(spaceName, member));
             } catch (error) {
               // They joined between the check and the create: not this action's to undo.
               if (!(error instanceof ChatApiError && error.status === 409)) throw error;
             }
-            if (created) added.push(created.id);
+            if (created) added.push(addedMembership(created));
             store.setMemberProgress(actionId, { added });
           }
         } catch (error) {
@@ -2354,7 +2435,7 @@ export class GoogleChatGatekeeperImpl
           throw new Error(`Added ${added.length} of ${action.members.length} people before Google Chat ` +
             "refused the next one. Apply this change again to add the rest.", { cause: error });
         }
-        return added.length > 0 ? { type: "addedMembers", membershipNames: added } : { type: "none" };
+        return added.length > 0 ? { type: "addedMembers", members: added } : { type: "none" };
       }
       default:
         action satisfies never;
@@ -2379,9 +2460,39 @@ export class GoogleChatGatekeeperImpl
     // Later actions in the same conversation were written against a simulation that included
     // this one, so the gadget has to start again.
     const restart = store.hasLaterInSpace(actionId, chatActionSpaceName(action));
+    if (action.type === "addMembers") await this.#rollBackMembers(actionId, action);
     if (action.type === "sendMessage" && store.wasAttempted(actionId)) store.markWithdrawnAttempt(actionId);
     store.remove(actionId);
     return restart ? { restart } : undefined;
+  }
+
+  /**
+   * Remove the people a partly applied addition already added, before it is rejected: once the
+   * record is gone nothing could undo them, and a rejected change should leave no one behind.
+   * Throws, keeping the action pending, when someone could not be removed, so the reviewer learns
+   * of it and can reject again after removing them in Google Chat.
+   */
+  async #rollBackMembers(actionId: number, action: ChatAddMembersAction): Promise<void> {
+    const store = new ChatStore(this.ctx.storage);
+    const progress = store.memberProgress(actionId);
+    if (progress.added.length === 0 && progress.inFlight === undefined) return;
+    await this.#exclusively(actionId, async () => {
+      const api = this.#api();
+      const members = [...progress.added];
+      // The person whose create went unanswered counts as added, as a retried apply would count them.
+      if (progress.inFlight !== undefined) {
+        const existing = await api.getMembershipRecord(action.spaceName, progress.inFlight);
+        if (existing && existing.membership.state !== "notMember" &&
+            !members.some(entry => entry.name === existing.membership.id)) {
+          members.push(addedMembership(existing));
+        }
+      }
+      const result = await removeAddedMembers(api, this.#spaceWrites, members);
+      if (result?.canRetry) {
+        throw new Error(`This change already added some people before it was rejected. ${result.message}`);
+      }
+      store.setMemberProgress(actionId, { added: [] });
+    });
   }
 
   async revertAction(actionId: number): Promise<RevertResult> {
