@@ -4,10 +4,10 @@
 
 import { describe, expect, it } from "vitest";
 import {
-  ChatAction, PendingChatAction, overlayMessage, overlayMessageList, overlayReactions,
-  pendingMessageActionId, pendingMessageName,
+  ChatAction, PendingChatAction, chatActionSpaceName, findPendingMember, overlayMembers, overlayMessage,
+  overlayMessageList, overlayReactions, pendingMessageActionId, pendingMessageName,
 } from "../src/chat-state";
-import type { ChatMessageInfo, ChatUser } from "../src/chat-types";
+import type { ChatMembership, ChatMessageInfo, ChatUser } from "../src/chat-types";
 
 const SPACE = "spaces/AAAA";
 const SELF: ChatUser = { id: "users/me", name: "Ada", type: "human" };
@@ -176,5 +176,38 @@ describe("reaction overlay", () => {
       .toEqual([]);
     expect(emojis(overlayReactions([ownParty], pending(add), { ...context, exhausted: true })))
       .toEqual([["🎉", "users/me"]]);
+  });
+});
+
+describe("queued member additions", () => {
+  const add = (members: string[], spaceName = SPACE): ChatAction =>
+    ({ type: "addMembers", spaceName, members, submittedAt: 0 });
+  const joined: ChatMembership = {
+    id: `${SPACE}/members/1`, state: "joined", role: "member", kind: "user", user: OTHER,
+  };
+
+  it("names the conversation it affects", () => {
+    expect(chatActionSpaceName(add(["users/2"]))).toBe(SPACE);
+  });
+
+  it("appears as pending invitations on the final page only", () => {
+    const queue = pending(add(["users/2", "users/bo@example.com"]));
+    expect(overlayMembers([joined], queue, { spaceName: SPACE, exhausted: false })).toEqual([joined]);
+    const last = overlayMembers([joined], queue, { spaceName: SPACE, exhausted: true });
+    expect(last.map(member => member.kind === "user" && member.user.id))
+      .toEqual(["users/other", "users/2", "users/bo@example.com"]);
+    expect(last.slice(1).every(member => member.pending && member.state === "invited")).toBe(true);
+  });
+
+  it("stays out of other conversations and drops someone Google already shows", () => {
+    const queue = pending(add(["users/other"]), add(["users/3"], "spaces/BBBB"));
+    expect(overlayMembers([joined], queue, { spaceName: SPACE, exhausted: true })).toEqual([joined]);
+  });
+
+  it("is found by reference, emails case-insensitively, and vanishes when rejected", () => {
+    const queue = pending(add(["users/bo@example.com"]));
+    expect(findPendingMember(queue, SPACE, "users/Bo@Example.com")?.pending).toBe(true);
+    expect(findPendingMember(queue, "spaces/BBBB", "users/bo@example.com")).toBeUndefined();
+    expect(findPendingMember([], SPACE, "users/bo@example.com")).toBeUndefined();
   });
 });

@@ -25,6 +25,11 @@
 // Every read authorizes an observation before returning anything, and every write is queued as
 // an action and only reaches Google from applyAction(). Reads meanwhile answer as though the
 // queued writes had already landed; chat-state.ts owns that simulation.
+//
+// The only membership change is adding people to an existing space or group chat
+// (ChatSpace.addMembers), its own approval kind and never auto-approvable. It needs the private
+// Chat members grant (see CHAT_MEMBERS_GRANT), checked at queue and at apply time, and its revert
+// removes exactly the memberships it created.
 
 import { DurableObject, RpcStub, RpcTarget, restore } from "cloudflare:workers";
 import { validateRpc } from "capnweb-validate";
@@ -46,7 +51,9 @@ import {
   validateChatSpaceId, validateChatThreadId, validateChatWindow,
 } from "./chat-api";
 import {
-  ChatAction, ChatNewConversation, ChatQueuedAttachment, ChatSendMessageAction, PendingChatAction, chatActionSpaceName,
+  ChatAction, ChatAddMembersAction, ChatNewConversation, ChatQueuedAttachment, ChatSendMessageAction,
+  PendingChatAction, chatActionSpaceName,
+  findPendingMember, overlayMembers, pendingMembership,
   overlayMessage, overlayMessageList, overlayReactions, pendingMessageActionId,
   pendingMessageInfo, pendingSpaceName, pendingSpaceRequestId, pendingThreadActionId,
 } from "./chat-state";
@@ -69,6 +76,7 @@ import { verifyGoogleSubresourceAccess, type GoogleVerifierApi } from "./google-
 import CHAT_TYPES_CODE from "./chat-types.txt";
 import { describeConversation, needsDescription, participantNames } from "./chat-names";
 import { obsContext } from "./observability";
+import { CHAT_MEMBERS_GRANT } from "./resources";
 
 const logger = obsContext.createLogger({ component: "gatekeeper.google.chat", vendorId: "google" });
 
@@ -127,10 +135,14 @@ const START_CONVERSATION_ACTION: ActionKind = {
 };
 const EDIT_MESSAGE_ACTION: ActionKind = { tag: "chatEditMessage", label: "Edit Chat messages" };
 const REACTION_ACTION: ActionKind = { tag: "chatReaction", label: "Chat reactions" };
+const ADD_MEMBERS_ACTION: ActionKind = {
+  tag: "chatAddMembers", label: "Add people to Chat conversations",
+};
 
 /**
  * The kinds a user may opt into auto-approving. Starting a conversation is its own kind, so
- * replying where the user already talks can be trusted without trusting cold outreach.
+ * replying where the user already talks can be trusted without trusting cold outreach. Adding
+ * people is never auto-approvable: a new member can usually read the conversation's history.
  */
 const AUTO_APPROVABLE_ACTIONS: ActionKind[] = [
   SEND_MESSAGE_ACTION, START_CONVERSATION_ACTION, EDIT_MESSAGE_ACTION, REACTION_ACTION,
@@ -142,7 +154,9 @@ type ChatRevertInfo =
   | { type: "sentMessage"; messageName: string }
   | { type: "updatedMessage"; messageName: string; previousText: string; text: string }
   | { type: "addedReaction"; reactionName: string }
-  | { type: "removedReaction"; messageName: string; emoji: string };
+  | { type: "removedReaction"; messageName: string; emoji: string }
+  /** The `spaces/{space}/members/{member}` names of exactly the memberships an action created. */
+  | { type: "addedMembers"; membershipNames: string[] };
 
 type RevertResult = void | { message?: string; canRetry?: boolean; restart?: boolean };
 
@@ -352,8 +366,21 @@ class ChatStore {
     for (const file of action ? attachmentFiles(action) : []) this.#files.delete(file);
     this.#kv.delete(`chat:action:${id}`);
     this.#kv.delete(`chat:filesReleased:${id}`);
+    this.#kv.delete(`chat:memberProgress:${id}`);
     this.markSubmitted(id);
     this.clearAttempt(id);
+  }
+
+  /**
+   * How far applying an addition of people has got: the memberships it created, and the person
+   * whose create was sent with no answer yet, whose membership a retry then counts as its own.
+   */
+  memberProgress(id: number): { added: string[]; inFlight?: string } {
+    return this.#kv.get<{ added: string[]; inFlight?: string }>(`chat:memberProgress:${id}`) ?? { added: [] };
+  }
+
+  setMemberProgress(id: number, progress: { added: string[]; inFlight?: string }): void {
+    this.#kv.put(`chat:memberProgress:${id}`, progress);
   }
 
   clearAttempt(id: number): void {
@@ -489,6 +516,8 @@ type ChatContext = {
   readonly boundSpace?: string;
   /** Immutable thread boundary inherited by every capability descended from a thread. */
   readonly boundThread?: string;
+  /** Whether the account holds the Chat members grant, read live so a withdrawal counts at once. */
+  holdsMembersGrant(): Promise<boolean>;
   /** Bind a hook on new messages in a conversation, or in one of its threads. */
   subscribe(spaceName: string, threadName: string | undefined, hook: RpcStub<ChatMessageHookTarget>,
             options: ChatSubscribeOptions): Promise<void>;
@@ -856,6 +885,28 @@ async function undo(
         await api.createReaction(info.messageName, info.emoji);
       }
       return;
+    case "addedMembers": {
+      // Exactly the memberships the action created: never anyone who was already there.
+      const left: string[] = [];
+      for (const name of info.membershipNames) {
+        try {
+          // Several writes in a row, so each waits its turn, as a send's uploads do.
+          await pacer.run(name.slice(0, name.indexOf("/members/")), () => api.deleteMembership(name));
+        } catch (error) {
+          if (!(error instanceof ChatApiError) || error.status !== 403) throw error;
+          left.push(name);
+        }
+      }
+      if (left.length > 0) {
+        return {
+          message: `Couldn't remove ${left.length} of the people this change added, either because this ` +
+            "connection may no longer manage members (reconnect Google Chat to allow it) or because they " +
+            "now manage the conversation. Remove them in Google Chat.",
+          canRetry: true,
+        };
+      }
+      return;
+    }
     default:
       info satisfies never;
       throw new Error("Unknown Google Chat revert record.");
@@ -969,6 +1020,76 @@ const peopleNames = (people: ChatNewConversation["members"]) =>
 const personLabel = (person: ChatNewConversation["members"][number]) => person.name
   ? person.email ? `${person.name} <${person.email}>` : `${person.name} (${person.id})`
   : person.email ?? person.id;
+
+/** Most people one call may add to a conversation, which keeps each approval readable. */
+const MAX_ADDED_MEMBERS = 20;
+
+const RECONNECT_FOR_MEMBERS = "This Google Chat connection wasn't allowed to add people to conversations. " +
+  "Reconnect Google Chat and allow managing members to turn it on.";
+
+/**
+ * Queue adding people to a space or group chat, returning how they read while pending. People
+ * already there or already queued are left out, so the approval names only real additions.
+ */
+async function queueAddMembers(
+  ctx: ChatContext, spaceName: string, people: readonly string[],
+): Promise<ChatMembership[]> {
+  if (ctx.boundThread !== undefined) throw new Error("A thread capability can't add people to its conversation.");
+  requireInScope(ctx, spaceName);
+  // Chat matches email addresses case-insensitively, so naming someone twice must not count twice.
+  const users = [...new Set(people.map(person => {
+    const name = chatUserName(person.trim());
+    return name.includes("@") ? name.toLowerCase() : name;
+  }))];
+  if (users.length === 0 || users.length > MAX_ADDED_MEMBERS) {
+    throw new Error(`Name between 1 and ${MAX_ADDED_MEMBERS} people to add.`);
+  }
+  if (users.some(user => user === "users/me" || user === ctx.self.id)) {
+    throw new Error("Leave yourself out: you are already in this conversation.");
+  }
+  if (users.includes("users/all")) throw new Error("Name each person to add.");
+  if (!await ctx.holdsMembersGrant()) throw new Error(RECONNECT_FOR_MEMBERS);
+
+  const info = await ctx.api.getSpace(spaceName);
+  if (info.type === "directMessage") {
+    throw new Error("People can't be added to a direct message. To talk with more people, start a group " +
+      "chat with everyone using sendDirectMessage().");
+  }
+  const pending = ctx.store.listForSpace(spaceName);
+  const toAdd: string[] = [];
+  let alreadyIn = 0;
+  // One at a time: Chat allows 15 member reads a second per conversation.
+  for (const user of users) {
+    if (findPendingMember(pending, spaceName, user)) continue;
+    const existing = await ctx.api.getMembership(spaceName, user);
+    if (existing && existing.state !== "notMember") alreadyIn++;
+    else toAdd.push(user);
+  }
+  await observe(ctx, "Check Google Chat conversation members",
+    `Checked whether ${users.length} person(s) are already in ${spaceName}; ${alreadyIn} are.`,
+    [chatSubresourceId({ kind: "chatSpaceMembers", spaceName })]);
+  if (toAdd.length === 0) {
+    throw new Error("Everyone named is already in this conversation or queued to be added to it.");
+  }
+
+  const recipient = await describeConversation(ctx.api, info, ctx.self.id);
+  const action: ChatAddMembersAction = { type: "addMembers", spaceName, members: toAdd, submittedAt: Date.now() };
+  const count = toAdd.length === 1 ? "1 person" : `${toAdd.length} people`;
+  const id = await submitChatAction(ctx, action, {
+    title: sanitizeTitle(`Add ${count} to ${recipient.name ?? spaceName} in Google Chat`),
+    ...buildDescription(
+      `Add ${count} to ${spaceLabel(recipient)} as ${userLabel(ctx.self)}. Depending on the conversation ` +
+      "and their settings, Google adds each person directly or invites them. New members can usually " +
+      "read the conversation's earlier messages.")
+      .list("People", toAdd.map(user => user.slice("users/".length)))
+      .finish(),
+    implementsRevert: true,
+    actionKind: ADD_MEMBERS_ACTION,
+    autoApprovable: false,
+  });
+  // The caller's own submission echoed back: nothing here was read from Google.
+  return toAdd.map(user => pendingMembership(id, user));
+}
 
 /**
  * Queue a message to exactly these people, in their existing direct message or group chat, or
@@ -1402,8 +1523,16 @@ class ChatSpaceImpl extends ChatRpcTarget implements ChatSpace {
 
   async listMembers(): Promise<Cursor<ChatMembership>> {
     return chatCursor(this.ctx, {
-      fetchPage: pageToken =>
-        this.ctx.api.listMembers(this.#spaceName, pageToken ? { pageToken } : {}),
+      fetchPage: async pageToken => {
+        const page = await this.ctx.api.listMembers(this.#spaceName, pageToken ? { pageToken } : {});
+        // People queued to be added join the final page, as pending invitations.
+        return {
+          ...page,
+          items: overlayMembers(page.items, this.ctx.store.listForSpace(this.#spaceName), {
+            spaceName: this.#spaceName, exhausted: page.nextPageToken === undefined,
+          }),
+        };
+      },
       buildEntries: async items => items,
       authorize: entries => observe(
         this.ctx,
@@ -1415,15 +1544,24 @@ class ChatSpaceImpl extends ChatRpcTarget implements ChatSpace {
   }
 
   async findMember(user: string): Promise<ChatMembership | null> {
-    const membership = await this.ctx.api.getMembership(this.#spaceName, user);
+    const reference = chatUserName(user.trim());
+    const membership = await this.ctx.api.getMembership(this.#spaceName, reference)
+      .then(found => found && found.state !== "notMember" ? found
+        : findPendingMember(this.ctx.store.listForSpace(this.#spaceName), this.#spaceName, reference) ?? found);
     await observe(
       this.ctx,
       "Look up a Google Chat conversation member",
-      membership
+      membership?.pending
+        ? `${reference} is queued to be added to ${this.#spaceName}.`
+        : membership
         ? `${chatUserName(user)} is a ${membership.role} of ${this.#spaceName}.`
         : `${chatUserName(user)} is not a member of ${this.#spaceName}.`,
       [chatSubresourceId({ kind: "chatSpaceMembers", spaceName: this.#spaceName })]);
     return membership;
+  }
+
+  async addMembers(people: string[]): Promise<ChatMembership[]> {
+    return queueAddMembers(this.ctx, this.#spaceName, people);
   }
 
   async post(text: string, options?: ChatSendOptions): Promise<ChatMessageEntry> {
@@ -1795,6 +1933,13 @@ export class GoogleChatGatekeeperImpl
     return new ChatApi(opts => this.#tokens.get(opts));
   }
 
+  /** Whether the account holds {@link CHAT_MEMBERS_GRANT}, asked of it each time. */
+  async #holdsMembersGrant(): Promise<boolean> {
+    const account = this.ctx.exports.UserAccount.get(
+      this.ctx.exports.UserAccount.idFromString(this.ctx.props.userObjectId));
+    return (await account.getGrantedResourceUrlPatterns()).includes(CHAT_MEMBERS_GRANT);
+  }
+
   #boundSpaceName(): string | undefined {
     const spaceId = this.ctx.props.spaceId;
     return spaceId === undefined ? undefined : `spaces/${validateChatSpaceId(spaceId)}`;
@@ -1921,6 +2066,7 @@ export class GoogleChatGatekeeperImpl
       store: new ChatStore(this.ctx.storage),
       self,
       ...(boundSpace !== undefined ? { boundSpace } : {}),
+      holdsMembersGrant: () => this.#holdsMembersGrant(),
       subscribe: (spaceName, threadName, hook, options) =>
         this.#subscribe(queue, self, spaceName, threadName, hook, options),
     };
@@ -2170,6 +2316,45 @@ export class GoogleChatGatekeeperImpl
         await this.#spaceWrites.note(spaceOf(action.messageName),
           () => store.attemptWrite(actionId, () => api.deleteReaction(existing.id)));
         return removed;
+      }
+      case "addMembers": {
+        const { spaceName } = action;
+        requireInScope(scope, spaceName);
+        if (scope.boundThread !== undefined) throw new Error("A thread binding can't add people to its conversation.");
+        if (!await this.#holdsMembersGrant()) throw new Error(RECONNECT_FOR_MEMBERS);
+        if ((await api.getSpace(spaceName)).type === "directMessage") {
+          throw new Error("People can't be added to a direct message.");
+        }
+        // Google takes no request id for a membership, so progress is kept per person: a retry
+        // skips whoever an earlier attempt added, and counts as its own only the membership of the
+        // one person whose create went unanswered. Anyone else already there is left alone, and a
+        // revert will not remove them.
+        const progress = store.memberProgress(actionId);
+        const added = [...progress.added];
+        try {
+          for (const member of action.members) {
+            const existing = await api.getMembership(spaceName, member);
+            if (existing && existing.state !== "notMember") {
+              if (progress.inFlight === member && !added.includes(existing.id)) added.push(existing.id);
+              continue;
+            }
+            store.setMemberProgress(actionId, { added, inFlight: member });
+            let created: ChatMembership | undefined;
+            try {
+              created = await this.#spaceWrites.run(spaceName, () => api.createMembership(spaceName, member));
+            } catch (error) {
+              // They joined between the check and the create: not this action's to undo.
+              if (!(error instanceof ChatApiError && error.status === 409)) throw error;
+            }
+            if (created) added.push(created.id);
+            store.setMemberProgress(actionId, { added });
+          }
+        } catch (error) {
+          if (added.length === 0) throw error;
+          throw new Error(`Added ${added.length} of ${action.members.length} people before Google Chat ` +
+            "refused the next one. Apply this change again to add the rest.", { cause: error });
+        }
+        return added.length > 0 ? { type: "addedMembers", membershipNames: added } : { type: "none" };
       }
       default:
         action satisfies never;

@@ -3,7 +3,8 @@
 // An action submitted for approval is not sent to Google until applyAction() runs, but every read
 // through this gatekeeper reflects the queued writes: a queued message appears in the space's
 // history, a queued edit shows its new text, and the connected user's queued reactions appear in
-// (or vanish from) the detailed reaction list. Aggregate
+// (or vanish from) the detailed reaction list, and people queued to be added to a conversation
+// appear among its members as pending invitations. Aggregate
 // reaction counts stay provider-backed, because a count does not say whether the connected user
 // is already included in it.
 //
@@ -14,7 +15,7 @@
 
 import type { ActionFileReference } from "@gadgets/gatekeeper-kit/action-files";
 import type {
-  ChatListMessagesOptions, ChatMessageInfo, ChatReaction, ChatUser,
+  ChatListMessagesOptions, ChatMembership, ChatMessageInfo, ChatReaction, ChatUser,
 } from "./chat-types";
 import { chatTimeInWindow } from "./chat-api";
 
@@ -69,10 +70,22 @@ export type ChatReactionAction = ChatActionBase & {
   emoji: string;
 };
 
+export type ChatAddMembersAction = ChatActionBase & {
+  type: "addMembers";
+  /** The space or group chat, never a direct message. */
+  spaceName: string;
+  /**
+   * The people to add, each as the `users/{user}` reference the caller gave: a Chat id, or
+   * `users/{email}`. None was a member when the action was queued.
+   */
+  members: string[];
+};
+
 export type ChatAction =
   | ChatSendMessageAction
   | ChatUpdateMessageAction
-  | ChatReactionAction;
+  | ChatReactionAction
+  | ChatAddMembersAction;
 
 /** A stored action together with the id the approval queue knows it by. */
 export type PendingChatAction = { id: number; action: ChatAction };
@@ -119,7 +132,7 @@ function pendingActionId(name: string, prefix: string): number | undefined {
 
 /** The space an action affects, used to keep one space's overlay out of another's reads. */
 export function chatActionSpaceName(action: ChatAction): string {
-  if (action.type === "sendMessage") return action.spaceName;
+  if (action.type === "sendMessage" || action.type === "addMembers") return action.spaceName;
   if (action.type === "updateMessage" && action.spaceName) return action.spaceName;
   return action.messageName.slice(0, action.messageName.indexOf("/messages/"));
 }
@@ -249,4 +262,54 @@ export function overlayReactions(
     }
   }
   return result;
+}
+
+/** How a person queued to be added to a conversation looks among its members until applied. */
+export function pendingMembership(actionId: number, member: string): ChatMembership {
+  return {
+    id: `pending:member:${actionId}:${member}`,
+    state: "invited",
+    role: "member",
+    pending: true,
+    kind: "user",
+    user: { id: member, type: "human" },
+  };
+}
+
+/** The people queued to be added to `spaceName`, each with the action that adds them. */
+export function pendingMembers(
+  pending: readonly PendingChatAction[], spaceName: string,
+): Array<{ actionId: number; member: string }> {
+  return pending.flatMap(({ id, action }) =>
+    action.type === "addMembers" && action.spaceName === spaceName
+      ? action.members.map(member => ({ actionId: id, member }))
+      : []);
+}
+
+/**
+ * Overlay one page of a conversation's members with the people queued to be added to it, on the
+ * final page. Nobody queued was a member when queued, so nothing on the provider's pages is
+ * replaced; someone who joined meanwhile is shown by Google and left out of the queued entries,
+ * when the page names them by the same reference.
+ */
+export function overlayMembers(
+  members: readonly ChatMembership[],
+  pending: readonly PendingChatAction[],
+  context: { spaceName: string; exhausted: boolean },
+): ChatMembership[] {
+  if (!context.exhausted) return [...members];
+  const present = new Set(members.flatMap(m => m.kind === "user" && m.state !== "notMember" ? [m.user.id] : []));
+  const queued = pendingMembers(pending, context.spaceName)
+    .filter(({ member }) => !present.has(member))
+    .map(({ actionId, member }) => pendingMembership(actionId, member));
+  return [...members, ...queued];
+}
+
+/** The queued membership for `user`, a `users/{user}` reference, or undefined if none is queued. */
+export function findPendingMember(
+  pending: readonly PendingChatAction[], spaceName: string, user: string,
+): ChatMembership | undefined {
+  const wanted = user.toLowerCase();
+  const match = pendingMembers(pending, spaceName).find(({ member }) => member.toLowerCase() === wanted);
+  return match && pendingMembership(match.actionId, match.member);
 }

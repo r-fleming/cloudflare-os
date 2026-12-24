@@ -100,6 +100,12 @@ export type ChatMembership = {
   state: "joined" | "invited" | "notMember";
   /** The member's role in the space. */
   role: "member" | "assistantManager" | "manager";
+  /**
+   * Set when the membership is an addition queued with `ChatSpace.addMembers()` and not yet
+   * approved. Its `id` is then temporary, and its `user.id` may be the email address it was asked
+   * for by.
+   */
+  pending?: true;
 } & (
   | {
     kind: "user";
@@ -548,6 +554,26 @@ export interface ChatSpace extends RpcTarget {
    * that user is not a member or cannot be found.
    */
   findMember(user: string): Promise<ChatMembership | null>;
+
+  /**
+   * Add people to this space or group chat as the connected user. Each person is a `users/{user}`
+   * resource name or an email address, at most 20 per call. People already in the conversation,
+   * or already queued to be added, are left out; the call throws if that leaves nobody.
+   *
+   * The addition is queued for the user's approval, like a message. Until it is approved, the
+   * people it adds appear in `listMembers()` and `findMember()` with `pending: true` and state
+   * `"invited"`. Once applied, Google adds each person directly or invites them, depending on the
+   * space and their settings. New members can usually read the conversation's earlier messages.
+   * Reverting the approved action removes exactly the people it added.
+   *
+   * Throws for a direct message, which can't gain members (use `ChatSession.sendDirectMessage()`
+   * with everyone to start a group chat instead), and when the connection wasn't allowed to manage
+   * members: reconnecting Google Chat asks the user for that permission. Google Groups can't be
+   * added this way, and Google refuses people outside the organization unless the space allows
+   * external users. A send queued "to exactly these people" with `sendDirectMessage()` refuses to
+   * post once the group chat's members have changed.
+   */
+  addMembers(people: string[]): Promise<ChatMembership[]>;
 
   /**
    * Post a top-level message to this conversation as the connected user.

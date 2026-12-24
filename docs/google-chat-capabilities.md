@@ -191,6 +191,18 @@ text from another conversation, which Chat shows to everyone who can read the fo
 Event history, explicit message deletion, and generic drafts/patches are absent. Undo-send
 remains supported internally.
 
+`space.addMembers(people)` adds up to 20 people, by `users/{user}` id or email address, to an
+existing space or group chat; a direct message is refused, since Google can't add members to one.
+It needs `chat.memberships`, held through a private grant that every Chat account or conversation
+consent asks for, so existing connections gain it when they reconnect and one that declined it is
+told to reconnect. People already in the conversation or already queued are left out. The addition
+is its own approval kind, never auto-approvable, because new members can usually read the
+conversation's history; until it is approved the people appear in `listMembers()` and
+`findMember()` as `pending`, `"invited"` memberships. Google takes no request id for a membership,
+so applying keeps per-person progress and a retry skips whoever it already added. Reverting removes
+exactly the memberships the action created. Thread capabilities can't add people. Google Groups
+can't be added to group chats, and people outside the organization only to spaces that allow them.
+
 Every send (`post`, `reply`, `sendDirectMessage`) takes `options.attachments`: up to 10 files of
 at most 10 MiB each and 20 MiB in all, since they arrive as one call's arguments and Workers RPC
 caps those at 32 MiB. Each is a filename, a parameterless media type and its bytes. With one, the text

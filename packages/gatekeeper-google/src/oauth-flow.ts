@@ -1,5 +1,5 @@
 import { findResourceType, getResourceTypeId } from "@gadgets/workshop-shared/gatekeeper";
-import { SUPPORTED_RESOURCES, isPrivateGrant, recordedResourceUrlPatterns, resourceUrlPatternsToOAuthScopes, validateResourceUrlPatterns, withDriveWrites } from "./resources";
+import { SUPPORTED_RESOURCES, isPrivateGrant, recordedResourceUrlPatterns, resourceUrlPatternsToOAuthScopes, validateResourceUrlPatterns, withChatMembers, withDriveWrites } from "./resources";
 
 const FLOW_KEY = "oauthFlow";
 const NONCE_LIFETIME_MS = 10 * 60 * 1000;
@@ -53,7 +53,7 @@ export function prepareOAuthFlow(kv: SynchronousKv, initiationNonce: string,
     expiresAt: now + NONCE_LIFETIME_MS,
     stage: "initiation",
     mode,
-    requestedResources: withDriveWrites(requestedResources),
+    requestedResources: withChatMembers(withDriveWrites(requestedResources)),
   });
 }
 
