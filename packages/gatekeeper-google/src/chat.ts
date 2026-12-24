@@ -29,8 +29,9 @@
 // The only membership change is adding people to an existing space or group chat
 // (ChatSpace.addMembers), its own approval kind and never auto-approvable. It needs the deployment
 // to turn it on (GOOGLE_CHAT_MEMBERS) and the private Chat members grant (see CHAT_MEMBERS_GRANT),
-// both checked at queue and at apply time. Its revert, and a reject after a partial apply, remove
-// exactly the memberships it created, unless the person has since left and rejoined.
+// both checked at queue and at apply time. Applying skips anyone Google refuses for good. Its
+// revert removes exactly the memberships it created, unless the person has since left and
+// rejoined, and a reject after a partial apply tries to, without ever failing the reject.
 
 import { DurableObject, RpcStub, RpcTarget, restore } from "cloudflare:workers";
 import { validateRpc } from "capnweb-validate";
@@ -862,8 +863,9 @@ async function removeAddedMembers(
   const refused: string[] = [];
   let rejoined = 0;
   for (const { name, createTime } of members) {
-    const spaceName = name.slice(0, name.indexOf("/members/"));
-    const user = `users/${name.slice(name.indexOf("/members/") + "/members/".length)}`;
+    const [, spaceName, memberId] = /^(spaces\/[^/]+)\/members\/([^/]+)$/.exec(name) ?? [];
+    if (!spaceName || !memberId) throw new Error("Unexpected Google Chat membership name in a revert record.");
+    const user = `users/${memberId}`;
     try {
       const current = await api.getMembershipRecord(spaceName, user);
       if (!current || current.membership.state === "notMember") continue;
@@ -1065,6 +1067,15 @@ const MEMBERS_DISABLED = "Adding people to Google Chat conversations isn't turne
 
 const MEMBERS_ON_APP = "A Chat bot connection can't add people to conversations.";
 
+/**
+ * Whether Google definitely refused a membership create, so nothing was added: a 4xx answer to a
+ * request with no earlier attempt of unknown outcome. Throttling (429) and a lapsed token (401)
+ * are not refusals of the person, and are retried by applying again.
+ */
+const isSettledRefusal = (error: unknown): error is ChatApiError =>
+  error instanceof ChatApiError && error.status >= 400 && error.status < 500 &&
+  error.status !== 401 && error.status !== 429 && !error.afterUncertainAttempt;
+
 /** An addition's record of a membership it created. */
 const addedMembership = (record: ChatMembershipRecord): AddedMembership => ({
   name: record.membership.id,
@@ -1120,7 +1131,8 @@ async function queueAddMembers(
   const recipient = await describeConversation(ctx.api, info, ctx.self.id);
   // Name each person a reviewer is asked about: an email reads as itself, and a user ID by the
   // profile name the connected account can see, when it can see one.
-  const names = await ctx.api.profileNames(toAdd);
+  // Names only help the reviewer, so a People API failure leaves the IDs rather than failing.
+  const names = await ctx.api.profileNames(toAdd).catch(() => new Map<string, string>());
   const peopleLabels = toAdd.map(user => {
     const ref = user.slice("users/".length);
     const name = names.get(user);
@@ -2410,6 +2422,10 @@ export class GoogleChatGatekeeperImpl
         const progress = store.memberProgress(actionId);
         const added = [...progress.added];
         const owns = (name: string) => added.some(entry => entry.name === name);
+        // People Google refused for good this attempt (not allowed in this space, no such
+        // account): they are skipped rather than holding everyone after them back, since applying
+        // again would only be refused again.
+        let refused: ChatApiError | undefined;
         try {
           for (const member of action.members) {
             const existing = await api.getMembershipRecord(spaceName, member);
@@ -2424,17 +2440,23 @@ export class GoogleChatGatekeeperImpl
             try {
               created = await this.#spaceWrites.run(spaceName, () => api.createMembership(spaceName, member));
             } catch (error) {
-              // They joined between the check and the create: not this action's to undo.
-              if (!(error instanceof ChatApiError && error.status === 409)) throw error;
+              if (!isSettledRefusal(error)) throw error; // Unknown outcome: a retry claims it if it landed.
+              // 409: they joined between the check and the create, so not this action's to undo.
+              if (error.status !== 409) refused ??= error;
             }
             if (created) added.push(addedMembership(created));
+            // Settled either way, so a later retry or rollback never claims this person.
             store.setMemberProgress(actionId, { added });
           }
         } catch (error) {
           if (added.length === 0) throw error;
           throw new Error(`Added ${added.length} of ${action.members.length} people before Google Chat ` +
-            "refused the next one. Apply this change again to add the rest.", { cause: error });
+            "stopped answering. Apply this change again to add the rest.", { cause: error });
         }
+        // Refusals with nobody added most likely concern the connection itself (it may no longer
+        // add people here), so the apply fails and can be retried once that is fixed, rather than
+        // succeed having done nothing.
+        if (refused && added.length === 0) throw refused;
         return added.length > 0 ? { type: "addedMembers", members: added } : { type: "none" };
       }
       default:
@@ -2467,16 +2489,18 @@ export class GoogleChatGatekeeperImpl
   }
 
   /**
-   * Remove the people a partly applied addition already added, before it is rejected: once the
-   * record is gone nothing could undo them, and a rejected change should leave no one behind.
-   * Throws, keeping the action pending, when someone could not be removed, so the reviewer learns
-   * of it and can reject again after removing them in Google Chat.
+   * Try to remove the people a partly applied addition already added, before it is rejected: once
+   * the record is gone nothing could undo them, and a rejected change should leave no one behind.
+   *
+   * Best effort, and never throws: a reject must succeed even after an apply of uncertain outcome
+   * (see `Gatekeeper.rejectAction()`), so anyone who can't be removed now (Google refuses or
+   * doesn't answer) stays in the conversation, as any effect that already landed does.
    */
   async #rollBackMembers(actionId: number, action: ChatAddMembersAction): Promise<void> {
-    const store = new ChatStore(this.ctx.storage);
-    const progress = store.memberProgress(actionId);
+    const progress = new ChatStore(this.ctx.storage).memberProgress(actionId);
     if (progress.added.length === 0 && progress.inFlight === undefined) return;
-    await this.#exclusively(actionId, async () => {
+    this.#inFlight.add(actionId);
+    try {
       const api = this.#api();
       const members = [...progress.added];
       // The person whose create went unanswered counts as added, as a retried apply would count them.
@@ -2488,11 +2512,12 @@ export class GoogleChatGatekeeperImpl
         }
       }
       const result = await removeAddedMembers(api, this.#spaceWrites, members);
-      if (result?.canRetry) {
-        throw new Error(`This change already added some people before it was rejected. ${result.message}`);
-      }
-      store.setMemberProgress(actionId, { added: [] });
-    });
+      if (result?.message) console.warn(`Rejected Chat addition ${actionId}: ${result.message}`);
+    } catch (error) {
+      console.warn(`Rejected Chat addition ${actionId} left people it added`, error);
+    } finally {
+      this.#inFlight.delete(actionId);
+    }
   }
 
   async revertAction(actionId: number): Promise<RevertResult> {

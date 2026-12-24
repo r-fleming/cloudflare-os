@@ -567,7 +567,9 @@ export interface ChatSpace extends RpcTarget {
    * Reverting the approved action removes exactly the people it added, except anyone who has
    * since left and rejoined on their own.
    *
-   * A deployment may have adding people turned off, in which case this always throws saying so.
+   * When it is applied, anyone Google refuses (see below) is skipped and the rest are added, so
+   * check `findMember()` afterwards to see who was. A deployment may have adding people turned
+   * off, in which case this always throws saying so.
    *
    * Throws for a direct message, which can't gain members (use `ChatSession.sendDirectMessage()`
    * with everyone to start a group chat instead), and when the connection wasn't allowed to manage

@@ -200,10 +200,11 @@ is its own approval kind, never auto-approvable, because new members can usually
 conversation's history; until it is approved the people appear in `listMembers()` and
 `findMember()` as `pending`, `"invited"` memberships. Google takes no request id for a membership,
 so applying keeps per-person progress and a retry skips whoever it already added. Reverting removes
-exactly the memberships the action created, skipping anyone Google shows as having rejoined since;
-rejecting a partly applied addition removes whoever it already added. The approval names each
-person by profile name where the account can see one. It is off unless the deployment sets
-`GOOGLE_CHAT_MEMBERS=on`. Thread capabilities and Chat bot connections can't add people. Google Groups
+exactly the memberships the action created, skipping anyone Google shows as having rejoined since.
+Applying skips people Google refuses outright, failing only if nobody could be added; rejecting a
+partly applied addition tries to remove whoever it already added, and the reject succeeds either
+way. The approval names each person by profile name where the account can see one. It is off
+unless the deployment sets `GOOGLE_CHAT_MEMBERS=on`. Thread capabilities can't add people. Google Groups
 can't be added to group chats, and people outside the organization only to spaces that allow them.
 
 Every send (`post`, `reply`, `sendDirectMessage`) takes `options.attachments`: up to 10 files of

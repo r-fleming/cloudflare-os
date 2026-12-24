@@ -163,6 +163,8 @@ function chatBackend() {
     memberCreates: [] as string[],
     /** People whose members.create Chat refuses, as for someone outside an internal-only space. */
     memberRefusals: new Set<string>(),
+    /** People whose members.create fails with a 503, adding nothing, until removed. */
+    memberOutages: new Set<string>(),
     /** Add members but lose the responses with this status until cleared. */
     loseMemberCreate: 0,
     /** Each membership name a members.delete was sent for. */
@@ -285,6 +287,7 @@ function chatBackend() {
       const id = state.directory.find(person => person.email === ref)?.id ?? ref;
       state.memberCreates.push(member.name);
       if (state.memberRefusals.has(member.name)) return json({error: {status: "PERMISSION_DENIED"}}, 403);
+      if (state.memberOutages.has(member.name)) return json({error: {status: "UNAVAILABLE"}}, 503);
       const name = `${SPACE_NAME}/members/${id}`;
       if (state.members.some(item => item.name === name)) return json({error: {status: "ALREADY_EXISTS"}}, 409);
       const created = {...joined(id), createTime: new Date(Date.now() + state.memberCreates.length).toISOString()};
@@ -2724,8 +2727,10 @@ describe("adding people to a conversation", () => {
     const backend = members();
     const chat = chatHarness(backend);
     await chat.allowAddingPeople();
-    using space = await chat.session();
-    await space.addMembers(["users/222"]);
+    {
+      using space = await chat.session();
+      await space.addMembers(["users/222"]);
+    }
     await chat.restart(); // The facet restarts with the deployment's own variables: off.
     await expect(chat.applyAction(1)).rejects.toThrow(/isn't turned on/);
     expect(backend.state.memberCreates).toEqual([]);
@@ -2763,32 +2768,66 @@ describe("adding people to a conversation", () => {
     expect(backend.state.memberDeletes).toEqual([`${SPACE_NAME}/members/333`]);
   });
 
+  it("skips someone Google refuses and adds the rest, failing only when nobody could be added", async () => {
+    const backend = members();
+    const chat = chatHarness(backend);
+    await chat.allowAddingPeople();
+    using space = await chat.session();
+    await space.addMembers(["users/222", "users/333"]);
+    await space.addMembers(["users/555"]);
+    backend.state.memberRefusals.add("users/222");
+    backend.state.memberRefusals.add("users/555");
+    await chat.applyAction(1);
+    expect(backend.state.memberCreates).toEqual(["users/222", "users/333"]);
+    expect(await space.findMember("users/222")).toBeNull();
+    await expect(chat.applyAction(2)).rejects.toThrow(/members\.create failed \[http=403 PERMISSION_DENIED\]/);
+    // Reverting the first removes only the person it added.
+    await chat.revertAction(1);
+    expect(backend.state.memberDeletes).toEqual([`${SPACE_NAME}/members/333`]);
+  });
+
+  it("never claims, on retry, someone whose create Google refused outright", async () => {
+    const backend = members();
+    const chat = chatHarness(backend);
+    await chat.allowAddingPeople();
+    using space = await chat.session();
+    await space.addMembers(["users/222", "users/333"]);
+    backend.state.memberRefusals.add("users/222");
+    backend.state.memberOutages.add("users/333");
+    await expect(chat.applyAction(1)).rejects.toThrow(/http=503/);
+    // Someone else adds 222 meanwhile; the retry must not count them as this change's.
+    backend.state.members.push(joined("222"));
+    backend.state.memberOutages.clear();
+    await chat.applyAction(1);
+    await chat.revertAction(1);
+    expect(backend.state.memberDeletes).toEqual([`${SPACE_NAME}/members/333`]);
+  });
+
   it("removes whoever a partly applied addition added when it is rejected", async () => {
     const backend = members();
     const chat = chatHarness(backend);
     await chat.allowAddingPeople();
     using space = await chat.session();
     await space.addMembers(["users/222", "users/333"]);
-    backend.state.memberRefusals.add("users/333");
+    backend.state.memberOutages.add("users/333");
     await expect(chat.applyAction(1)).rejects.toThrow(/Added 1 of 2 people/);
     await chat.rejectAction(1);
     expect(backend.state.memberDeletes).toEqual([`${SPACE_NAME}/members/222`]);
     expect(await chat.storageKeys("chat:memberProgress:")).toEqual([]);
   });
 
-  it("keeps a rejected partial addition pending when someone it added can't be removed", async () => {
+  it("still rejects a partial addition when someone it added can't be removed", async () => {
     const backend = members();
     const chat = chatHarness(backend);
     await chat.allowAddingPeople();
     using space = await chat.session();
     await space.addMembers(["users/222", "users/333"]);
-    backend.state.memberRefusals.add("users/333");
+    backend.state.memberOutages.add("users/333");
     await expect(chat.applyAction(1)).rejects.toThrow(/Added 1 of 2/);
     backend.state.memberDeleteFailure = 403;
-    await expect(chat.rejectAction(1)).rejects.toThrow(/already added some people/);
-    backend.state.memberDeleteFailure = 0;
-    await chat.rejectAction(1);
-    expect(backend.state.members.some(member => member.name === `${SPACE_NAME}/members/222`)).toBe(false);
+    await expect(chat.rejectAction(1)).resolves.toBeUndefined();
+    expect(backend.state.members.some(member => member.name === `${SPACE_NAME}/members/222`)).toBe(true);
+    expect(await chat.storageKeys("chat:action:")).toEqual([]);
   });
 
   it("reports people a revert couldn't remove, so it can be retried", async () => {
