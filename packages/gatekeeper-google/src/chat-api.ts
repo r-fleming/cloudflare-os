@@ -10,6 +10,10 @@
 // Admin surfaces are absent for the same reason: no `useAdminAccess`, no `chat.admin.*` scope, no
 // domain-wide delegation, and no import mode. A caller can only ever reach what the connected
 // user could reach in the Chat UI.
+//
+// Adding people to a conversation (`members.create`) and removing them again to undo that
+// (`members.delete`) need the broader `chat.memberships` scope, which the gatekeeper holds only
+// through its private Chat members grant; every other call here needs only the read scopes.
 
 import { AccessTokenProvider, fetchWithAuthRetry } from "./auth-retry";
 import { chatButtonsFromRaw, chatCardsFromRaw } from "./chat-cards";
@@ -396,7 +400,17 @@ export type ChatMembershipRaw = {
   role?: string;
   member?: ChatUserRaw;
   groupMember?: { name?: string };
+  createTime?: string;
 };
+
+/** A membership with when Google created it, kept internally to undo additions safely. */
+export type ChatMembershipRecord = { membership: ChatMembership; createTime?: string };
+
+function chatMembershipRecord(raw: ChatMembershipRaw): ChatMembershipRecord | null {
+  const membership = chatMembershipFromRaw(raw);
+  if (!membership) return null;
+  return typeof raw.createTime === "string" ? { membership, createTime: raw.createTime } : { membership };
+}
 
 export type ChatReactionRaw = {
   name?: string;
@@ -1120,15 +1134,68 @@ export class ChatApi {
 
   /** Returns null when the named user is not a member of the space or does not exist. */
   async getMembership(spaceName: string, user: string): Promise<ChatMembership | null> {
+    return (await this.getMembershipRecord(spaceName, user))?.membership ?? null;
+  }
+
+  /**
+   * {@link getMembership} with when the membership was created, which tells a membership this
+   * gatekeeper created apart from a later one of the same person: a membership's name is the
+   * person's user ID, so someone removed who rejoins has the same name again.
+   */
+  async getMembershipRecord(spaceName: string, user: string): Promise<ChatMembershipRecord | null> {
     const spaceId = chatSpaceId(spaceName);
     // A person's membership ID is their user ID.
     const member = chatUserName(user).slice("users/".length);
     try {
-      return chatMembershipFromRaw(await this.#request<ChatMembershipRaw>(
-        "members.get", `/spaces/${spaceId}/members/${encodeURIComponent(member)}`)) ?? null;
+      return chatMembershipRecord(await this.#request<ChatMembershipRaw>(
+        "members.get", `/spaces/${spaceId}/members/${encodeURIComponent(member)}`));
     } catch (error) {
       // 404 is "not a member".
       if (isChatUserNotFound(error)) return null;
+      throw error;
+    }
+  }
+
+  /**
+   * Add a person to a space or group chat as the connected user, returning their new membership.
+   * `user` is a `users/{user}` id or an email address. Depending on the space and the person's
+   * settings Google either adds them at once or invites them. Needs the `chat.memberships` scope.
+   *
+   * Google takes no request id here, so this is not idempotent: a caller retrying after an
+   * uncertain attempt must check {@link getMembership} first. Google answers ALREADY_EXISTS (409)
+   * for someone already in the conversation.
+   */
+  async createMembership(
+    spaceName: string, user: string,
+    options: { beforeSend?: (afterUncertainAttempt: boolean) => Promise<void> } = {},
+  ): Promise<ChatMembershipRecord> {
+    const spaceId = chatSpaceId(spaceName);
+    const raw = await this.#request<ChatMembershipRaw>("members.create", `/spaces/${spaceId}/members`, {
+      method: "POST",
+      body: JSON.stringify({ member: { name: chatUserName(user), type: "HUMAN" } }),
+      ...(options.beforeSend ? { beforeSend: options.beforeSend } : {}),
+    });
+    const record = chatMembershipRecord(raw);
+    if (!record) throw new Error("Google Chat returned a membership with no member.");
+    return record;
+  }
+
+  /**
+   * Remove a membership, given its `spaces/{space}/members/{member}` name. Returns false when it
+   * was already gone. Needs the `chat.memberships` scope.
+   */
+  async deleteMembership(membershipName: string): Promise<boolean> {
+    const match = /^spaces\/([^/]+)\/members\/([^/]+)$/.exec(membershipName);
+    if (!match) throw new Error("Expected a membership name of the form spaces/{space}/members/{member}.");
+    const spaceId = validateChatSpaceId(match[1]);
+    const member = chatUserName(match[2]).slice("users/".length);
+    try {
+      await this.#request<unknown>(
+        "members.delete", `/spaces/${spaceId}/members/${encodeURIComponent(member)}`,
+        { method: "DELETE", idempotent: true });
+      return true;
+    } catch (error) {
+      if (error instanceof ChatApiError && error.status === 404) return false;
       throw error;
     }
   }

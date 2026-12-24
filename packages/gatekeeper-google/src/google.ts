@@ -203,7 +203,7 @@ import {
   GOOGLE_DRIVE_RESOURCE, GOOGLE_GROUP_RESOURCE, GOOGLE_TASK_LIST_RESOURCE, GOOGLE_TASKS_RESOURCE,
   RESOURCE_BY_KIND,
   SUPPORTED_RESOURCES, creatableKind, nativeFileUrl,
-  DRIVE_WRITES_GRANT, grantedResourceUrlPatterns, hasDriveResourceGrant, isPrivateGrant,
+  CHAT_MEMBERS_GRANT, DRIVE_WRITES_GRANT, chatMembersEnabled, grantedResourceUrlPatterns, hasDriveResourceGrant, isPrivateGrant,
   parseResourceUrl, recordedResourceUrlPatterns, type DriveAccessLevel, type RecordedResourceGrant,
 } from "./resources";
 
@@ -341,6 +341,8 @@ type Env = Cloudflare.Env & GoogleOAuthEnv & PushHooksEnv & {
   CLIENT_SECRET?: string;
   // `write` (the default) or `read`: the most this deployment lets a Drive connection do.
   GOOGLE_DRIVE_ACCESS?: string;
+  // `on` lets Chat bindings add people to conversations; off when unset.
+  GOOGLE_CHAT_MEMBERS?: string;
 }
 
 // =======================================================================================
@@ -774,6 +776,8 @@ export class UserAccount extends DurableObject<Env> {
     // Drive writes need. The grant stays in the attempt, so it is asked for again once they are
     // allowed.
     let withheld = driveAccessCap(this.env) === "write" ? [] : [DRIVE_WRITES_GRANT];
+    // Likewise adding people to Chat conversations, which a deployment must turn on.
+    if (!chatMembersEnabled(this.env)) withheld.push(CHAT_MEMBERS_GRANT);
     return beginStoredOAuthFlow(
         this.ctx.storage.kv, initiationNonce, oauthNonce, oauthRedirectUri, Date.now(), withheld);
   }

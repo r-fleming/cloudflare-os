@@ -651,6 +651,32 @@ describe("Chat provider error handling", () => {
     expect(await stubResponse(403, {}).profileNames(["users/123"])).toEqual(new Map());
   });
 
+  it("adds a person as a human member, keeping the creation time, and removes a membership once", async () => {
+    const requests: Array<{ url: string; method: string; body?: string }> = [];
+    let status = 200;
+    vi.stubGlobal("fetch", async (input: string, init: RequestInit = {}) => {
+      requests.push({ url: input, method: init.method ?? "GET", ...(init.body ? { body: init.body as string } : {}) });
+      return new Response(JSON.stringify(init.method === "DELETE" ? {} : {
+        name: "spaces/AAAA/members/222", state: "INVITED", createTime: "2026-12-24T10:00:00Z",
+        member: { name: "users/222", type: "HUMAN" },
+      }), { status });
+    });
+    const api = new ChatApi(async () => "token");
+    const created = await api.createMembership("spaces/AAAA", "bo@example.com");
+    expect(created).toMatchObject({ membership: { id: "spaces/AAAA/members/222", state: "invited" },
+      createTime: "2026-12-24T10:00:00Z" });
+    expect(requests[0]).toMatchObject({ method: "POST" });
+    expect(new URL(requests[0].url).pathname).toBe("/v1/spaces/AAAA/members");
+    expect(JSON.parse(requests[0].body!)).toEqual({ member: { name: "users/bo@example.com", type: "HUMAN" } });
+
+    expect(await api.deleteMembership("spaces/AAAA/members/222")).toBe(true);
+    expect(requests[1]).toMatchObject({ method: "DELETE" });
+    expect(new URL(requests[1].url).pathname).toBe("/v1/spaces/AAAA/members/222");
+    status = 404;
+    expect(await api.deleteMembership("spaces/AAAA/members/222")).toBe(false);
+    await expect(api.deleteMembership("spaces/AAAA/messages/222")).rejects.toThrow(/membership name/);
+  });
+
   // Chat error prose can quote message text back, so only the closed google.rpc code enum may
   // travel — a fabricated status string must not reach the error message.
   it("surfaces the canonical rpc code and nothing else from an error body", async () => {

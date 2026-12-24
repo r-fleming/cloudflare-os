@@ -11,7 +11,7 @@ import {
   driveResourceUrl, grantedResourceUrlPatterns, groupResourceUrl, hasDriveResourceGrant, isPrivateGrant,
   nativeFileUrl, parseResourceUrl,
   recordedResourceUrlPatterns, resourceUrlPatternsToOAuthScopes, resourcesCoveredByScopes,
-  validateResourceUrlPatterns, withDriveWrites,
+  validateResourceUrlPatterns, withDriveWrites, CHAT_MEMBERS_GRANT, chatMembersEnabled, withChatMembers,
 } from "../src/resources";
 import type { DriveResourceTarget } from "../src/resources";
 
@@ -1378,5 +1378,50 @@ describe("Google Tasks resources", () => {
     expect(LEGACY_GRANTED_RESOURCE_URL_PATTERNS).not.toContain(GOOGLE_TASK_LIST_RESOURCE.urlPattern);
     expect(SCOPE_DERIVED_RESOURCE_URL_PATTERNS).not.toContain(GOOGLE_TASKS_RESOURCE.urlPattern);
     expect(SCOPE_DERIVED_RESOURCE_URL_PATTERNS).not.toContain(GOOGLE_TASK_LIST_RESOURCE.urlPattern);
+  });
+});
+
+describe("the Chat members grant", () => {
+  const MEMBERSHIPS = "https://www.googleapis.com/auth/chat.memberships";
+  const ACCOUNT = GOOGLE_CHAT_RESOURCE.urlPattern;
+
+  it("is private and asks only for chat.memberships", () => {
+    expect(isPrivateGrant(CHAT_MEMBERS_GRANT)).toBe(true);
+    expect(SUPPORTED_RESOURCES.map(resource => resource.urlPattern)).not.toContain(CHAT_MEMBERS_GRANT);
+    expect(resourceUrlPatternsToOAuthScopes([CHAT_MEMBERS_GRANT])).toContain(MEMBERSHIPS);
+    // No Chat resource requires it, so existing Chat grants are not retracted.
+    expect(resourceUrlPatternsToOAuthScopes(SUPPORTED_RESOURCES.map(resource => resource.urlPattern)))
+      .not.toContain(MEMBERSHIPS);
+  });
+
+  it("is added to a consent by a Chat account or conversation, but not a thread", () => {
+    expect(withChatMembers([ACCOUNT])).toEqual([ACCOUNT, CHAT_MEMBERS_GRANT]);
+    expect(withChatMembers([GOOGLE_CHAT_SPACE_RESOURCE.urlPattern]))
+      .toEqual([GOOGLE_CHAT_SPACE_RESOURCE.urlPattern, CHAT_MEMBERS_GRANT]);
+    expect(withChatMembers([CHAT_MEMBERS_GRANT, ACCOUNT])).toEqual([CHAT_MEMBERS_GRANT, ACCOUNT]);
+    for (let other of [[], [GOOGLE_CHAT_THREAD_RESOURCE.urlPattern], [GMAIL_RESOURCE.urlPattern]]) {
+      expect(withChatMembers(other)).toEqual(other);
+    }
+  });
+
+  it("is held only when chat.memberships was granted, and declining it keeps Chat", () => {
+    let patterns = withChatMembers([ACCOUNT]);
+    let granted = { resourceUrlPatterns: patterns, oauthScopes: resourceUrlPatternsToOAuthScopes(patterns) };
+    expect(grantedResourceUrlPatterns(granted)).toContain(CHAT_MEMBERS_GRANT);
+
+    let declined = { resourceUrlPatterns: patterns, oauthScopes: resourceUrlPatternsToOAuthScopes([ACCOUNT]) };
+    expect(grantedResourceUrlPatterns(declined)).not.toContain(CHAT_MEMBERS_GRANT);
+    expect(grantedResources(declined)).toEqual([ACCOUNT]);
+    expect(recordedResourceUrlPatterns(declined)).toContain(CHAT_MEMBERS_GRANT);
+  });
+
+  it("is turned on only by GOOGLE_CHAT_MEMBERS=on", () => {
+    for (let value of ["on", " ON ", "On"]) {
+      expect(chatMembersEnabled({ GOOGLE_CHAT_MEMBERS: value }), value).toBe(true);
+    }
+    expect(chatMembersEnabled({})).toBe(false);
+    for (let value of ["", "off", "true", "1", "yes"]) {
+      expect(chatMembersEnabled({ GOOGLE_CHAT_MEMBERS: value }), value).toBe(false);
+    }
   });
 });

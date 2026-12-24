@@ -570,8 +570,24 @@ export const DRIVE_WRITES_GRANT = "https://drive.google.com/drive/writes";
  */
 export const GROUP_MAIL_GRANT = "https://groups.google.com/mail";
 
+/**
+ * The grant that lets a Google Chat account or conversation binding add people to an existing
+ * space or group chat, and remove them again to undo that: `chat.memberships`, which the read-only
+ * `chat.memberships.readonly` every Chat resource requests does not cover.
+ *
+ * Private, as {@link DRIVE_WRITES_GRANT} is, and for the same reason: adding the scope to the Chat
+ * resources' own requirements would make every existing Chat grant count as missing until its
+ * owner reconnected. Instead every consent that asks for a Chat account or conversation resource
+ * asks for it too ({@link withChatMembers}), and declining it leaves Chat connected with adding
+ * people refused. Its scope also lists, renames and removes members, so what a binding may do with
+ * it stays enforced by the gatekeeper's code: only adding people through an approved action, and
+ * removing exactly those people when that action is reverted.
+ */
+export const CHAT_MEMBERS_GRANT = "https://chat.google.com/members";
+
 /** Grants requested and recorded like resources, but never bindable or shown to the Workshop. */
 const PRIVATE_GRANT_SCOPES: {urlPattern: string, scopes: string[]}[] = [
+  { urlPattern: CHAT_MEMBERS_GRANT, scopes: ["https://www.googleapis.com/auth/chat.memberships"] },
   { urlPattern: OFFICE_IMPORT_GRANT, scopes: [DRIVE_READONLY_SCOPE, DRIVE_FILE_SCOPE] },
   { urlPattern: SHARED_DRIVES_GRANT, scopes: [DRIVE_READONLY_SCOPE] },
   { urlPattern: CREATED_FILES_GRANT, scopes: [DRIVE_FILE_SCOPE] },
@@ -626,6 +642,33 @@ export function withDriveWrites(resourceUrlPatterns: readonly string[]): string[
   return hasDriveResourceGrant(resourceUrlPatterns)
     ? [...new Set([...resourceUrlPatterns, DRIVE_WRITES_GRANT])]
     : [...resourceUrlPatterns];
+}
+
+/** The Chat resources whose bindings can add people: not a thread, which shows no members. */
+const CHAT_MEMBERS_RESOURCE_PATTERNS = new Set([
+  GOOGLE_CHAT_RESOURCE.urlPattern,
+  GOOGLE_CHAT_SPACE_RESOURCE.urlPattern,
+]);
+
+/**
+ * What a consent asks for: `resourceUrlPatterns`, and with a Google Chat account or conversation
+ * among them also {@link CHAT_MEMBERS_GRANT}, so the connection can add people to conversations
+ * without a second consent. Declining it leaves the Chat resources granted.
+ */
+export function withChatMembers(resourceUrlPatterns: readonly string[]): string[] {
+  return resourceUrlPatterns.some(pattern => CHAT_MEMBERS_RESOURCE_PATTERNS.has(pattern))
+    ? [...new Set([...resourceUrlPatterns, CHAT_MEMBERS_GRANT])]
+    : [...resourceUrlPatterns];
+}
+
+/**
+ * Whether this deployment lets Chat bindings add people, from the Worker's `GOOGLE_CHAT_MEMBERS`:
+ * only `on` (trimmed, in any case) allows it. Unset, empty or anything else keeps it off, so no
+ * consent asks Google for `chat.memberships` and every `addMembers()` is refused, until whoever
+ * deploys has added the scope to the OAuth app's consent screen and turned it on.
+ */
+export function chatMembersEnabled(env: { GOOGLE_CHAT_MEMBERS?: string }): boolean {
+  return env.GOOGLE_CHAT_MEMBERS?.trim().toLowerCase() === "on";
 }
 
 /** Rejects any pattern that is not a known grantable resource or private grant. */

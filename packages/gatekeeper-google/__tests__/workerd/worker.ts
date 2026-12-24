@@ -797,6 +797,13 @@ export class TestHooks extends DurableObject<Cloudflare.Env> {
     return this.#chat(facetName, id, props).revertAction(actionId);
   }
 
+  /** Set Worker variables on the facet, as a deployment that sets them runs it, until it restarts. */
+  async chatSetEnv(
+      facetName: string, id: string, props: GoogleChatGatekeeperImplProps, vars: Record<string, string>,
+  ): Promise<void> {
+    await (this.#chat(facetName, id, props) as unknown as TestChat).testSetEnv(vars);
+  }
+
   /** The facet's storage keys under a prefix, to see what it still holds. */
   async chatStorageKeys(
       facetName: string, id: string, props: GoogleChatGatekeeperImplProps, prefix: string,
@@ -1884,6 +1891,7 @@ type TestChat = GoogleChatGatekeeperImpl & {
   testRestoreThrough(hooks: string, facet: ChatFacet): void;
   testStorageKeys(prefix: string): string[];
   testAgeAttachments(ms: number): void;
+  testSetEnv(vars: Record<string, string>): void;
 };
 
 const testChatPrototype = GoogleChatGatekeeperImpl.prototype as TestChat;
@@ -1907,6 +1915,11 @@ testChatPrototype.testRestoreThrough = function(hooks, facet) {
 testChatPrototype.testStorageKeys = function(prefix) {
   const { ctx } = this as unknown as { ctx: DurableObjectState };
   return [...ctx.storage.kv.list({ prefix })].map(([key]) => key);
+};
+
+testChatPrototype.testSetEnv = function(vars) {
+  const self = this as unknown as { env: Record<string, unknown> };
+  self.env = { ...self.env, ...vars };
 };
 
 testChatPrototype.testAgeAttachments = function(ms) {
